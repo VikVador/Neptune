@@ -11,6 +11,7 @@ __all__ = [
     "PATH_MODELS",
     "PATH_PATHS",
     "PATH_DIAGNOSTICS",
+    "PATH_LATENTS",
     "PATH_ANALYSIS",
     "PATH_GRID_U",
     "PATH_GRID_V",
@@ -52,7 +53,8 @@ PATH_DATASETS    = PATH_NEP_PROJECT / "datasets"
 PATH_MODELS      = PATH_NEP_PROJECT / "models"
 PATH_PATHS       = PATH_NEP_PROJECT / "paths"
 PATH_DIAGNOSTICS = PATH_NEP_SCRATCH / "diagnostics"
-PATH_ANALYSIS    = Path(__file__).parents[2] / "experiments" / "analysis"
+PATH_LATENTS     = PATH_NEP_SCRATCH / "latents"
+PATH_ANALYSIS   = Path(__file__).parents[2] / "experiments" / "analysis"
 
 # ----- Others
 #
