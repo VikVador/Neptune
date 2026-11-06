@@ -6,12 +6,12 @@ WandB:
 Cluster:
     "account"       : ["bsmfc"]
     "partition"     : ["gpu"]
-    "time"          : ["48:00:00"]
-    "nodes"         : [2]
-    "cpus-per-node" : [32]
-    "gpus-per-node" : [4]
-    "ram-per-node"  : ["240GB"]
-    "restarts"      : [3]
+    "time"          : ["12:00:00"]
+    "nodes"         : [1]
+    "cpus-per-node" : [16]
+    "gpus-per-node" : [2]
+    "ram-per-node"  : ["120GB"]
+    "restarts"      : [8]
 
 State:
     "saving"           : [true]
