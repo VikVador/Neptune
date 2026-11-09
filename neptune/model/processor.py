@@ -199,7 +199,7 @@ class Processor(nn.Module):
         lat_channels_era5    : Number of latent channels C_f of the ERA5 forcing.
         shape_ocean          : Latent grid of the ocean (Z', Y', X'), surface and ERA5 on (Y', X').
         mod_features         : Dimension D of the modulation noise vector.
-        date_features        : Dimension D_d of the encoded date, appended to the noise vector.
+        date_features        : Dimension D_d of the encoded date appended to the noise vector, 0 without the date.
         increments           : Whether to predict the increment from the last input state.
         hid_channels         : Number of hidden channels C_h of the tokens.
         hid_blocks           : Number of transformer blocks (in each transformer for 'cross' and 'triple').
@@ -233,6 +233,7 @@ class Processor(nn.Module):
 
         self.variant = variant
         self.mod_features = mod_features
+        self.date_features = date_features
         self.increments = increments
         self.shape_ocean = list(shape_ocean)
         self.shape_surface = self.shape_ocean[1:]
@@ -328,7 +329,7 @@ class Processor(nn.Module):
 
         # One noise vector per member, joined to the date to modulate every block
         noise = torch.randn(len(z_inp_s), self.mod_features, device=z_inp_s.device)
-        mod = torch.cat([noise, date], dim=-1)
+        mod = torch.cat([noise, date[:, : self.date_features]], dim=-1)
 
         # The previous states of a token are stacked along its channels, (B * E, T, N * C)
         h = torch.cat(

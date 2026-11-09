@@ -133,3 +133,19 @@ def test_processor_backward(processor: Processor) -> None:
     (z_out_s.mean() + z_out_o.mean()).backward()
 
     assert all(p.grad is not None for p in processor.parameters())
+
+
+def test_processor_without_date() -> None:
+    r"""Determines if a processor without the date gives the same forecast whatever the date."""
+
+    torch.manual_seed(0)
+    processor = Processor(variant="joint", **{**CONFIG, "date_features": 0}).eval()
+    z_inp_s, z_inp_o, z_f, date = _inputs(1)
+
+    with torch.no_grad():
+        torch.manual_seed(1)
+        z_s_a, z_o_a = processor(z_inp_s, z_inp_o, z_f, date)
+        torch.manual_seed(1)
+        z_s_b, z_o_b = processor(z_inp_s, z_inp_o, z_f, -date)
+
+    assert torch.equal(z_s_a, z_s_b) and torch.equal(z_o_a, z_o_b)
