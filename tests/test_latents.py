@@ -106,7 +106,7 @@ def test_encode_typical(group: str, tmp_path: Path, monkeypatch: pytest.MonkeyPa
     stats = latents.encode(model, dataloader, tmp_path / "training.zarr", "ENC_test/last")
     latents.save_statistics(stats, group, tmp_path / "statistics.zarr")
 
-    ds = xr.open_zarr(tmp_path / "training.zarr", group=group)
+    ds = xr.open_zarr(tmp_path / "training.zarr")
     z = ds[group].values
     assert z.shape == (5, 8, *SHAPE_LATENT[group]) and z.dtype == np.float32
     assert ds[group].encoding["chunks"] == (1, 8, *SHAPE_LATENT[group])
@@ -114,34 +114,24 @@ def test_encode_typical(group: str, tmp_path: Path, monkeypatch: pytest.MonkeyPa
     assert ds.attrs["checkpoint"] == "ENC_test/last" and np.isfinite(z).all()
 
     axes = (0, *range(2, z.ndim))
-    saved = xr.open_zarr(tmp_path / "statistics.zarr", group=group)[group]
+    saved = xr.open_zarr(tmp_path / "statistics.zarr")[group]
     assert saved.dims == ("statistic", "channel") and saved.shape == (2, 8)
     assert np.allclose(saved.sel(statistic="mean"), z.mean(axis=axes), rtol=1e-4, atol=1e-6)
     assert np.allclose(saved.sel(statistic="std"), z.std(axis=axes), rtol=1e-4, atol=1e-6)
 
 
-def test_encode_groups_replaced(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    r"""Determines if encoding a group again replaces only its own latents in the store of the split."""
+def test_encode_replaced(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    r"""Determines if encoding a split again replaces its latents instead of appending to them."""
 
     dates = ["2000-01-01", "2000-01-02", "2000-01-03"]
     path = tmp_path / "test.zarr"
-    for group in ("surface", "ocean"):
-        latents.encode(
-            tiny_encoder(group, monkeypatch),
-            DataLoader(FakeDataset(dates), batch_size=2),
-            path,
-            "ENC_test",
-        )
+    model = tiny_encoder("surface", monkeypatch)
+    latents.encode(model, DataLoader(FakeDataset(dates), batch_size=2), path, "ENC_test")
 
     # A single day, in a single batch
-    latents.encode(
-        tiny_encoder("surface", monkeypatch), DataLoader(FakeDataset(dates[:1])), path, "ENC_test"
-    )
+    latents.encode(model, DataLoader(FakeDataset(dates[:1])), path, "ENC_test")
 
-    tree = xr.open_datatree(path, engine="zarr")
-    assert sorted(tree.children) == ["ocean", "surface"]
-    assert tree["surface"].dataset.surface.shape == (1, 8, *SHAPE_LATENT["surface"])
-    assert tree["ocean"].dataset.ocean.shape == (3, 8, *SHAPE_LATENT["ocean"])
+    assert xr.open_zarr(path).surface.shape == (1, 8, *SHAPE_LATENT["surface"])
 
 
 def test_statistics_constant_channel(tmp_path: Path) -> None:
@@ -154,7 +144,7 @@ def test_statistics_constant_channel(tmp_path: Path) -> None:
     latents.update_statistics(stats, z)
     latents.save_statistics(stats, "surface", tmp_path / "statistics.zarr")
 
-    saved = xr.open_zarr(tmp_path / "statistics.zarr", group="surface").surface.values
+    saved = xr.open_zarr(tmp_path / "statistics.zarr").surface.values
     assert saved[0, 0] == 1.0 and 0.0 < saved[1, 0] <= 1e-8
     assert np.isclose(saved[0, 1], 11.5) and np.isclose(saved[1, 1], np.arange(24).std())
 
@@ -184,10 +174,10 @@ def test_encode_split_typical(
     )
 
     shape = (Y // 16, X // 16) if group != "ocean" else (Z // 16, Y // 16, X // 16)
-    ds = xr.open_zarr(tmp_path / "latents" / "training.zarr", group=group)
+    ds = xr.open_zarr(tmp_path / "latents" / group / "training.zarr")
     dates = np.array(["2000-01-01", "2000-01-02", "2000-01-03"], dtype="datetime64[ns]")
     assert ds[group].shape == (3, 8, *shape) and np.isfinite(ds[group].values).all()
     assert np.array_equal(ds.time.values, dates)
 
-    stats = xr.open_zarr(tmp_path / "latents" / "statistics.zarr", group=group)[group]
+    stats = xr.open_zarr(tmp_path / "latents" / group / "statistics.zarr")[group]
     assert stats.shape == (2, 8)

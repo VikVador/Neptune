@@ -50,11 +50,11 @@ def update_statistics(stats: list[OnlineStats], z: np.ndarray) -> None:
 
 
 def save_statistics(stats: list[OnlineStats], group: str, path: Path) -> None:
-    r"""Save the mean and standard deviation of each latent channel of a group in the statistics zarr store.
+    r"""Save the mean and standard deviation of each latent channel of a group in its statistics zarr store.
 
     Arguments:
         stats : Statistics of each latent channel (C_z,).
-        group : Group of variables, 'surface', 'ocean' or 'era5', the zarr group written.
+        group : Group of variables, 'surface', 'ocean' or 'era5', the name of the saved variable.
         path  : Path of the statistics zarr store.
     """
 
@@ -64,7 +64,7 @@ def save_statistics(stats: list[OnlineStats], group: str, path: Path) -> None:
         coords = {"statistic": ["mean", "std"]},
     )
 
-    xr.Dataset({group: statistics}).to_zarr(path, group=group, mode="w")
+    xr.Dataset({group: statistics}).to_zarr(path, mode="w")
 
 
 def encode(
@@ -73,12 +73,12 @@ def encode(
     path            : Path,
     checkpoint_name : str,
 ) -> list[OnlineStats]:
-    r"""Encode every state of a dataloader, in order, into the zarr group of the encoder, written one batch at a time.
+    r"""Encode every state of a dataloader, in order, into the zarr store of the split, written one batch at a time.
 
     Arguments:
         model           : Encoder of a group of variables, in evaluation mode.
         dataloader      : Single states and their dates, from NeptuneDataset, in order.
-        path            : Path of the latent zarr store of the split.
+        path            : Path of the latent zarr store of the group and split.
         checkpoint_name : Name of the checkpoint of the encoder, kept as an attribute of the latents.
 
     Returns:
@@ -105,11 +105,11 @@ def encode(
             attrs  = {"checkpoint": checkpoint_name},
         )
 
-        # The group is replaced by the first batch, with one day per chunk, and extended by the next ones
+        # The store is replaced by the first batch, with one day per chunk, and extended by the next ones
         if step == 0:
-            latents.to_zarr(path, group=group, mode="w", encoding={group: {"chunks": (1, *z.shape[1:])}})
+            latents.to_zarr(path, mode="w", encoding={group: {"chunks": (1, *z.shape[1:])}})
         else:
-            latents.to_zarr(path, group=group, append_dim="time")
+            latents.to_zarr(path, append_dim="time")
 
     return stats
 
@@ -154,11 +154,12 @@ def encode_split(
         worker_init_fn  = _init_worker,
     )
 
-    stats = encode(model, dataloader, PATH_LATENTS / f"{split}.zarr", checkpoint_name)
+    # One folder per group, with one store per split, so that a group is re-encoded alone
+    stats = encode(model, dataloader, PATH_LATENTS / group / f"{split}.zarr", checkpoint_name)
 
     # Only the training split defines the statistics used to standardize the latents
     if split == "training":
-        save_statistics(stats, group, PATH_LATENTS / "statistics.zarr")
+        save_statistics(stats, group, PATH_LATENTS / group / "statistics.zarr")
 
 
 if __name__ == "__main__":
