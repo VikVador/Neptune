@@ -245,6 +245,11 @@ class Processor(nn.Module):
         self.out_surface = nn.Linear(hid_channels, lat_channels_surface)
         self.out_ocean = nn.Linear(hid_channels, lat_channels_ocean)
 
+        # Zero outputs at initialization: with increments, the processor starts as persistence
+        for layer in (self.out_surface, self.out_ocean):
+            nn.init.zeros_(layer.weight)
+            nn.init.zeros_(layer.bias)
+
         # Absolute positional embedding, as in the DiT of azula
         self.pos_embedding = nn.Sequential(
             SineEncoding(hid_channels, omega=1e2),

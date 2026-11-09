@@ -46,8 +46,13 @@ def processor(request: pytest.FixtureRequest) -> Processor:
     r"""Tiny processor of each variant, in evaluation mode."""
 
     torch.manual_seed(0)
+    processor = Processor(variant=request.param, **CONFIG).eval()
 
-    return Processor(variant=request.param, **CONFIG).eval()
+    # The outputs start at zero, random ones stand for a trained processor
+    for layer in (processor.out_surface, processor.out_ocean):
+        torch.nn.init.normal_(layer.weight, std=0.1)
+
+    return processor
 
 
 def test_cross_attention_typical() -> None:
@@ -149,3 +154,16 @@ def test_processor_without_date() -> None:
         z_s_b, z_o_b = processor(z_inp_s, z_inp_o, z_f, -date)
 
     assert torch.equal(z_s_a, z_s_b) and torch.equal(z_o_a, z_o_b)
+
+
+def test_processor_persistence_at_initialization() -> None:
+    r"""Determines if a new processor forecasting increments starts as persistence."""
+
+    processor = Processor(variant="cross", **CONFIG).eval()
+    z_inp_s, z_inp_o, z_f, date = _inputs(2)
+
+    with torch.no_grad():
+        z_out_s, z_out_o = processor(z_inp_s, z_inp_o, z_f, date, members=3)
+
+    assert torch.equal(z_out_s, z_inp_s[:, -1:].expand_as(z_out_s))
+    assert torch.equal(z_out_o, z_inp_o[:, -1:].expand_as(z_out_o))
