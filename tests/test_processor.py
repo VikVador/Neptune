@@ -41,7 +41,7 @@ def _inputs(batch: int) -> tuple[torch.Tensor, ...]:
     )
 
 
-@pytest.fixture(scope="module", params=["cross", "joint"])
+@pytest.fixture(scope="module", params=["joint", "cross", "triple"])
 def processor(request: pytest.FixtureRequest) -> Processor:
     r"""Tiny processor of each variant, in evaluation mode."""
 

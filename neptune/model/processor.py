@@ -192,7 +192,7 @@ class Processor(nn.Module):
     r"""Creates the latent processor, an FGN transformer forecasting the next latent states.
 
     Arguments:
-        variant              : Architecture, 'cross' (two transformers) or 'joint' (one sequence).
+        variant              : Architecture, 'joint' (one sequence), 'cross' (two transformers) or 'triple' (three).
         input_states         : Number of previous latent states N given as input.
         lat_channels_surface : Number of latent channels C_s of the surface.
         lat_channels_ocean   : Number of latent channels C_o of the ocean.
@@ -202,7 +202,7 @@ class Processor(nn.Module):
         date_features        : Dimension D_d of the encoded date, appended to the noise vector.
         increments           : Whether to predict the increment from the last input state.
         hid_channels         : Number of hidden channels C_h of the tokens.
-        hid_blocks           : Number of transformer blocks (in each transformer for 'cross').
+        hid_blocks           : Number of transformer blocks (in each transformer for 'cross' and 'triple').
         attention_heads      : Number of attention heads H.
         kwargs               : Keyword arguments of the blocks (ffn_factor, dropout, rope, ...).
     """
@@ -226,8 +226,10 @@ class Processor(nn.Module):
         super().__init__()
 
         # Security
-        if variant not in ("cross", "joint"):
-            raise ValueError(f"ERROR - variant must be 'cross' or 'joint', got {variant}.")
+        if variant not in ("joint", "cross", "triple"):
+            raise ValueError(
+                f"ERROR - variant must be 'joint', 'cross' or 'triple', got {variant}."
+            )
 
         self.variant = variant
         self.mod_features = mod_features
@@ -252,8 +254,9 @@ class Processor(nn.Module):
 
         # 'cross': ERA5 tokens in their own transformer, read by the state blocks (cross-attention)
         # 'joint': all the tokens in a single sequence, with full self-attention in every block
+        # 'triple': ERA5, surface and ocean in three transformers, the surface and the ocean reading ERA5 and each other
         # In both, the noise and the date modulate every normalization layer
-        block = DiTCrossBlock if variant == "cross" else DiTBlock
+        block = DiTBlock if variant == "joint" else DiTCrossBlock
         config = {
             "mod_features": mod_features + date_features,
             "pos_channels": 3,
@@ -262,7 +265,11 @@ class Processor(nn.Module):
         }
 
         self.blocks = nn.ModuleList([block(hid_channels, **config) for _ in range(hid_blocks)])
-        if variant == "cross":
+        if variant == "triple":
+            self.blocks_ocean = nn.ModuleList([
+                block(hid_channels, **config) for _ in range(hid_blocks)
+            ])
+        if variant in ("cross", "triple"):
             self.blocks_era5 = nn.ModuleList([
                 DiTBlock(hid_channels, **config) for _ in range(hid_blocks)
             ])
@@ -339,6 +346,32 @@ class Processor(nn.Module):
             for block_era5, block in zip(self.blocks_era5, self.blocks, strict=True):
                 f = block_era5(f, mod, pos=self.positions_era5)
                 h = block(h, f, mod, pos=self.positions, pos_context=self.positions_era5)
+
+        # The surface and ocean tokens read ERA5 and each other as they were after the previous block
+        elif self.variant == "triple":
+            h_s, h_o = h.split(self.tokens, dim=1)
+            pos_s, pos_o = self.positions.split(self.tokens)
+            for block_era5, block_s, block_o in zip(
+                self.blocks_era5, self.blocks, self.blocks_ocean, strict=True
+            ):
+                f = block_era5(f, mod, pos=self.positions_era5)
+                h_s, h_o = (
+                    block_s(
+                        h_s,
+                        torch.cat([f, h_o], dim=1),
+                        mod,
+                        pos=pos_s,
+                        pos_context=torch.cat([self.positions_era5, pos_o]),
+                    ),
+                    block_o(
+                        h_o,
+                        torch.cat([f, h_s], dim=1),
+                        mod,
+                        pos=pos_o,
+                        pos_context=torch.cat([self.positions_era5, pos_s]),
+                    ),
+                )
+            h = torch.cat([h_s, h_o], dim=1)
 
         # All the tokens attend to each other, the ERA5 tokens being dropped at the end
         else:
