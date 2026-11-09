@@ -53,7 +53,7 @@ PATH_DATASETS    = PATH_NEP_PROJECT / "datasets"
 PATH_MODELS      = PATH_NEP_PROJECT / "models"
 PATH_PATHS       = PATH_NEP_PROJECT / "paths"
 PATH_DIAGNOSTICS = PATH_NEP_SCRATCH / "diagnostics"
-PATH_LATENTS     = PATH_NEP_SCRATCH / "latents"
+PATH_LATENTS     = PATH_NEP_PROJECT / "latents"
 PATH_ANALYSIS   = Path(__file__).parents[2] / "experiments" / "analysis"
 
 # ----- Others
