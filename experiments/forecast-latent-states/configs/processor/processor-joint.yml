@@ -44,4 +44,6 @@ Model:
     "hid_channels"    : [512]
     "hid_blocks"      : [8]
     "attention_heads" : [8]
+    "date_features"   : [2]
+    "rope"            : [true]
     "checkpointing"   : [true]
