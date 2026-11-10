@@ -198,6 +198,7 @@ class Processor(nn.Module):
         lat_channels_ocean   : Number of latent channels C_o of the ocean.
         lat_channels_era5    : Number of latent channels C_f of the ERA5 forcing.
         shape_ocean          : Latent grid of the ocean (Z', Y', X'), surface and ERA5 on (Y', X').
+        ocean_columns        : Whether an ocean token holds a whole column (Z' levels) instead of one level.
         mod_features         : Dimension D of the modulation noise vector.
         date_features        : Dimension D_d of the encoded date appended to the noise vector, 0 without the date.
         increments           : Whether to predict the increment from the last input state.
@@ -215,6 +216,7 @@ class Processor(nn.Module):
         lat_channels_ocean: int = 256,
         lat_channels_era5: int = 32,
         shape_ocean: Sequence[int] = (6, 32, 72),
+        ocean_columns: bool = False,
         mod_features: int = 32,
         date_features: int = 2,
         increments: bool = True,
@@ -237,13 +239,15 @@ class Processor(nn.Module):
         self.increments = increments
         self.shape_ocean = list(shape_ocean)
         self.shape_surface = self.shape_ocean[1:]
+        self.ocean_columns = ocean_columns
+        levels = self.shape_ocean[0] if ocean_columns else 1
 
         # Each type of token has its own projection, its bias telling the types apart
         self.in_surface = nn.Linear(input_states * lat_channels_surface, hid_channels)
-        self.in_ocean = nn.Linear(input_states * lat_channels_ocean, hid_channels)
+        self.in_ocean = nn.Linear(input_states * lat_channels_ocean * levels, hid_channels)
         self.in_era5 = nn.Linear(lat_channels_era5, hid_channels)
         self.out_surface = nn.Linear(hid_channels, lat_channels_surface)
-        self.out_ocean = nn.Linear(hid_channels, lat_channels_ocean)
+        self.out_ocean = nn.Linear(hid_channels, lat_channels_ocean * levels)
 
         # Zero outputs at initialization: with increments, the processor starts as persistence
         for layer in (self.out_surface, self.out_ocean):
@@ -291,7 +295,9 @@ class Processor(nn.Module):
         # Token positions (level, latitude, longitude), surface at level -1, ERA5 above at level -2
         positions_surface = _positions((1, *self.shape_surface))
         positions_surface[:, 0] = -1
-        positions_ocean = _positions(self.shape_ocean)
+        positions_ocean = _positions(
+            (1, *self.shape_surface) if ocean_columns else self.shape_ocean
+        )
         positions_era5 = _positions((1, *self.shape_surface))
         positions_era5[:, 0] = -2
 
@@ -340,7 +346,9 @@ class Processor(nn.Module):
         h = torch.cat(
             [
                 self.in_surface(z_inp_s.flatten(1, 2).flatten(2).transpose(1, 2)),
-                self.in_ocean(z_inp_o.flatten(1, 2).flatten(2).transpose(1, 2)),
+                self.in_ocean(
+                    z_inp_o.flatten(1, 3 if self.ocean_columns else 2).flatten(2).transpose(1, 2)
+                ),
             ],
             dim=1,
         )
@@ -390,7 +398,11 @@ class Processor(nn.Module):
         a, b = self.out_ada_zero(mod)
         h_s, h_o = ((a + 1) * self.out_norm(h) + b).split(self.tokens, dim=1)
         z_out_s = self.out_surface(h_s).transpose(1, 2).unflatten(2, self.shape_surface)
-        z_out_o = self.out_ocean(h_o).transpose(1, 2).unflatten(2, self.shape_ocean)
+        if self.ocean_columns:
+            z_out_o = self.out_ocean(h_o).transpose(1, 2).unflatten(2, self.shape_surface)
+            z_out_o = z_out_o.unflatten(1, (-1, self.shape_ocean[0]))
+        else:
+            z_out_o = self.out_ocean(h_o).transpose(1, 2).unflatten(2, self.shape_ocean)
 
         # The increment is added to the last input state
         if self.increments:

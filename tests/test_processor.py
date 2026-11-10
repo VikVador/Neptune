@@ -167,3 +167,19 @@ def test_processor_persistence_at_initialization() -> None:
 
     assert torch.equal(z_out_s, z_inp_s[:, -1:].expand_as(z_out_s))
     assert torch.equal(z_out_o, z_inp_o[:, -1:].expand_as(z_out_o))
+
+
+@pytest.mark.parametrize("variant", ["joint", "cross", "triple"])
+def test_processor_ocean_columns(variant: str) -> None:
+    r"""Determines if one token per ocean column gives fewer tokens and forecasts of the right shapes."""
+
+    torch.manual_seed(0)
+    processor = Processor(variant=variant, ocean_columns=True, **CONFIG).eval()
+    z_inp_s, z_inp_o, z_f, date = _inputs(2)
+
+    with torch.no_grad():
+        z_out_s, z_out_o = processor(z_inp_s, z_inp_o, z_f, date, members=3)
+
+    assert processor.tokens == [Y * X, Y * X]
+    assert z_out_s.shape == (2, 3, C_S, Y, X) and z_out_o.shape == (2, 3, C_O, Z, Y, X)
+    assert torch.equal(z_out_o, z_inp_o[:, -1:].expand_as(z_out_o))
