@@ -179,7 +179,7 @@ def training(
 
     # The Weights & Biases run is named after the architecture, the jobs of a same training sharing its name
     previous_name = None if checkpoint_name is None else Path(checkpoint_name).parts[0]
-    run_name      = generate_run_name(f"PRO_{model.variant}_hc{config.get('hid_channels', 1024)}_hb{config.get('hid_blocks', 16)}", previous_name, get_run_id())
+    run_name      = generate_run_name(f"PRO_{model.variant}_hc{config.get('hid_channels', 1024)}_hb{config.get('hid_blocks', 16)}_ff{config.get('ffn_factor', 4)}", previous_name, get_run_id())
     run_path      = PATH_MODELS / run_name
 
     # A job restarted after a crash or a time limit always resumes exactly where its run stopped

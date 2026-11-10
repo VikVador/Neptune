@@ -8,9 +8,9 @@ Cluster:
     "partition"     : ["gpu"]
     "time"          : ["12:00:00"]
     "nodes"         : [1]
-    "cpus-per-node" : [16]
-    "gpus-per-node" : [2]
-    "ram-per-node"  : ["120GB"]
+    "cpus-per-node" : [32]
+    "gpus-per-node" : [4]
+    "ram-per-node"  : ["240GB"]
     "restarts"      : [6]
 
 State:
@@ -38,12 +38,13 @@ Training:
     "learning_rate_end"   : [0.000001]
 
 Model:
-    "variant"         : ["joint"]
-    "input_states"    : [3]
+    "variant"         : ["cross"]
+    "input_states"    : [2]
     "increments"      : [true]
-    "hid_channels"    : [512]
-    "hid_blocks"      : [8]
-    "attention_heads" : [8]
-    "date_features"   : [2]
+    "hid_channels"    : [1024]
+    "hid_blocks"      : [16]
+    "attention_heads" : [16]
+    "ffn_factor"      : [4]
+    "date_features"   : [0]
     "rope"            : [true]
     "checkpointing"   : [true]
