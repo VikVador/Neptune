@@ -202,7 +202,8 @@ class Processor(nn.Module):
         mod_features         : Dimension D of the modulation noise vector.
         date_features        : Dimension D_d of the encoded date appended to the noise vector, 0 without the date.
         increments           : Whether to predict the increment from the last input state.
-        hid_channels         : Number of hidden channels C_h of the tokens.
+        increments_scale     : Whether the predicted increment is scaled by the std of the daily increments.
+        hid_channels        : Number of hidden channels C_h of the tokens.
         hid_blocks           : Number of transformer blocks (in each transformer for 'cross' and 'triple').
         attention_heads      : Number of attention heads H.
         kwargs               : Keyword arguments of the blocks (ffn_factor, dropout, rope, ...).
@@ -220,6 +221,7 @@ class Processor(nn.Module):
         mod_features: int = 32,
         date_features: int = 2,
         increments: bool = True,
+        increments_scale: bool = False,
         hid_channels: int = 1024,
         hid_blocks: int = 16,
         attention_heads: int = 8,
@@ -232,11 +234,13 @@ class Processor(nn.Module):
             raise ValueError(
                 f"ERROR - variant must be 'joint', 'cross' or 'triple', got {variant}."
             )
+        assert increments or not increments_scale, "ERROR - increments_scale needs increments."
 
         self.variant = variant
         self.mod_features = mod_features
         self.date_features = date_features
         self.increments = increments
+        self.increments_scale = increments_scale
         self.shape_ocean = list(shape_ocean)
         self.shape_surface = self.shape_ocean[1:]
         self.ocean_columns = ocean_columns
@@ -253,6 +257,13 @@ class Processor(nn.Module):
         for layer in (self.out_surface, self.out_ocean):
             nn.init.zeros_(layer.weight)
             nn.init.zeros_(layer.bias)
+
+        # Std of the daily increments of each channel (and level), set before training and saved with the weights
+        if increments_scale:
+            self.register_buffer("scale_surface", torch.ones(lat_channels_surface, 1, 1))
+            self.register_buffer(
+                "scale_ocean", torch.ones(lat_channels_ocean, shape_ocean[0], 1, 1)
+            )
 
         # Absolute positional embedding, as in the DiT of azula
         self.pos_embedding = nn.Sequential(
@@ -403,6 +414,11 @@ class Processor(nn.Module):
             z_out_o = z_out_o.unflatten(1, (-1, self.shape_ocean[0]))
         else:
             z_out_o = self.out_ocean(h_o).transpose(1, 2).unflatten(2, self.shape_ocean)
+
+        # The network outputs increments of unit variance, rescaled to the daily increments of each channel
+        if self.increments_scale:
+            z_out_s = self.scale_surface * z_out_s
+            z_out_o = self.scale_ocean * z_out_o
 
         # The increment is added to the last input state
         if self.increments:

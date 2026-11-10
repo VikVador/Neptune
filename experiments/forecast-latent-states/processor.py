@@ -2,6 +2,7 @@ r"""Train the latent processor, an FGN transformer forecasting the next latent s
 
 import argparse
 import math
+import time
 import torch
 import torch.distributed as dist
 import wandb
@@ -9,7 +10,7 @@ import wandb
 from albus.metrics import continuous_ranked_probability_score
 from omegaconf import OmegaConf
 from pathlib import Path
-from shaggy.dataloader import infinite_dataloader
+from shaggy.dataloader import get_fixed_indices, infinite_dataloader
 from shaggy.distributed import reduce_mean, setup_distributed
 from shaggy.optimizers.gradients import safe_gradient_step
 from shaggy.optimizers.soap import SOAP
@@ -18,6 +19,7 @@ from shaggy.tools import load, load_config, load_weights, save
 from shaggy.training import has_stagnated, load_state, save_state
 from torch import Tensor
 from torch.nn.parallel import DistributedDataParallel as DDP
+from torch.utils.data import DataLoader, DistributedSampler, Subset
 
 import neptune.data
 import neptune.data.latents
@@ -25,7 +27,7 @@ import neptune.model.processor
 import neptune.training
 
 from neptune.config import PATH_MODELS
-from neptune.data.latents import get_latent_dataloaders
+from neptune.data.latents import get_latent_dataloaders, load_increments_std
 from neptune.model.processor import Processor
 from neptune.tools import (
     generate_run_name,
@@ -61,9 +63,75 @@ def _build_model(
         model     = load(ckpt_path, Processor, device=str(device)).train()
     else:
         config = config_model
-        model  = Processor(**config).to(device)
+        model  = Processor(**config)
+
+        # The scales of the increments are saved with the weights, a resumed model keeps its own
+        if config.get("increments_scale", False):
+            model.scale_surface.copy_(load_increments_std("surface"))
+            model.scale_ocean.copy_(load_increments_std("ocean"))
+
+        model = model.to(device)
 
     return model, config
+
+
+def learning_rate_time(
+    step         : int,
+    progress     : float,
+    lr_start     : float,
+    lr_peak      : float,
+    lr_end       : float,
+    warmup_steps : int,
+) -> float:
+    r"""Compute the learning rate of a linear warmup over updates, then a cosine decay over a time budget.
+
+    Arguments:
+        step         : Optimizer step.
+        progress     : Fraction of the time budget spent, in [0, 1].
+        lr_start     : Learning rate at step 0.
+        lr_peak      : Learning rate at the end of the warmup.
+        lr_end       : Learning rate at the end of the budget.
+        warmup_steps : Number of updates of the warmup.
+
+    Returns:
+        lr : Learning rate of the next update.
+    """
+
+    if step < warmup_steps:
+        return lr_start + (lr_peak - lr_start) * step / warmup_steps
+
+    return lr_end + 0.5 * (lr_peak - lr_end) * (1 + math.cos(math.pi * min(progress, 1.0)))
+
+
+def validate(
+    model      : torch.nn.Module,
+    dataloader : torch.utils.data.DataLoader,
+    members    : int,
+    device     : torch.device,
+) -> list[float]:
+    r"""Compute the CRPS of fixed days, with the same noise at every validation.
+
+    Arguments:
+        model      : Processor, possibly wrapped by DDP.
+        dataloader : Fixed days to forecast.
+        members    : Number of ensemble members E per state.
+        device     : Target device.
+
+    Returns:
+        losses : CRPS of the latent surface and ocean states, averaged over the days.
+    """
+
+    model.eval()
+    losses = [0.0, 0.0]
+    with torch.no_grad(), torch.random.fork_rng(devices=[device] if device.type == "cuda" else []):
+        torch.manual_seed(0)
+        for batch in dataloader:
+            loss_surface, loss_ocean = forward_loss(model, batch, members, device)
+            losses[0] += loss_surface.item() / len(dataloader)
+            losses[1] += loss_ocean.item() / len(dataloader)
+    model.train()
+
+    return losses
 
 
 def forward_loss(
@@ -145,6 +213,10 @@ def training(
         lr_peak,
         lr_end,
         warmup_steps,
+        years_training,
+        samples_fit,
+        time_budget,
+        minutes_validation,
     ) = (
         config_state["saving"],
         config_state["checkpoint_name"],
@@ -166,6 +238,10 @@ def training(
         config_training["learning_rate_peak"],
         config_training["learning_rate_end"],
         config_training["warmup_steps"],
+        config_training.get("years_training"),
+        config_training.get("samples_fit"),
+        config_training.get("time_budget"),
+        config_training.get("minutes_validation"),
     )
 
     # Security
@@ -179,7 +255,10 @@ def training(
 
     # The Weights & Biases run is named after the architecture, the jobs of a same training sharing its name
     previous_name = None if checkpoint_name is None else Path(checkpoint_name).parts[0]
-    run_name      = generate_run_name(f"PRO_{model.variant}_hc{config.get('hid_channels', 1024)}_hb{config.get('hid_blocks', 16)}_ff{config.get('ffn_factor', 4)}{'_col' if config.get('ocean_columns') else ''}", previous_name, get_run_id())
+    # The target is the state (z), the increment (dz) or the increment scaled by its daily std (dzs)
+    target        = "dzs" if config.get("increments_scale") else "dz" if config.get("increments", True) else "z"
+    years         = "" if years_training is None else f"_y{min(years_training)}" + ("" if len(years_training) == 1 else f"-{max(years_training)}")
+    run_name      = generate_run_name(f"PRO_{model.variant}_hc{config.get('hid_channels', 1024)}_hb{config.get('hid_blocks', 16)}_ff{config.get('ffn_factor', 4)}{'_col' if config.get('ocean_columns') else ''}_{target}{years}", previous_name, get_run_id())
     run_path      = PATH_MODELS / run_name
 
     # A job restarted after a crash or a time limit always resumes exactly where its run stopped
@@ -229,12 +308,21 @@ def training(
         num_workers        = num_workers,
         input_states       = config.get("input_states", 2),
         in_memory          = in_memory,
+        years_training     = years_training,
         samples_validation = samples_validation,
         rank               = rank,
         world_size         = world_size,
         is_distributed     = is_distributed,
         seed               = optimizer_step,
     )
+
+    # Fixed training days, to follow how well the training days themselves are fitted
+    dataloader_fit = None
+    if samples_fit is not None:
+        dataset_fit    = Subset(dataloader_training.dataset, get_fixed_indices(len(dataloader_training.dataset), samples_fit))
+        sampler_fit    = DistributedSampler(dataset_fit, world_size, rank, shuffle=False) if is_distributed else None
+        dataloader_fit = DataLoader(dataset_fit, batch_size=batch_size_per_gpu, sampler=sampler_fit, num_workers=num_workers)
+
     dataloader_training = infinite_dataloader(
         dataloader_training,
         batches        = (steps_update - optimizer_step) * steps_gradient_accumulation,
@@ -276,12 +364,14 @@ def training(
     losses_validation        = []  if state is None else state["losses_validation"]
     loss_validation_best     = float("inf") if state is None else state["loss_validation_best"]
     loss_training_best       = float("inf") if state is None else state["loss_training_best"]
+    time_training            = 0.0 if state is None else state.get("time_training", 0.0)
     raw_model                = model.module if hasattr(model, "module") else model
 
     # Waiting for processes to be ready
     if is_distributed:
         dist.barrier(device_ids=[local_rank] if device.type == "cuda" else None)
 
+    time_start = time.perf_counter()
     for step, batch in enumerate(dataloader_training):
 
         # Forward pass and loss, the surface and the ocean weighing the same
@@ -317,9 +407,21 @@ def training(
         optimizer_step          += 1
         scheduler.step()
 
+        # The budget counts the training time only, the validations and the checkpoints excluded
+        time_training += time.perf_counter() - time_start
+        if is_distributed:
+            time_training = reduce_mean(time_training, device)
+        out_of_time = time_budget is not None and time_training >= 60 * time_budget
+
+        # With a time budget, the cosine decay follows the fraction of the budget spent instead of the updates
+        if time_budget is not None:
+            for group in optimizer.param_groups:
+                group["lr"] = learning_rate_time(optimizer_step, time_training / (60 * time_budget), lr_start, lr_peak, lr_end, warmup_steps)
+        learning_rate = optimizer.param_groups[0]["lr"]
+
         # Logging to console if not using WandB
         if config_wandb["mode"] == "disabled":
-            print(f"Step {optimizer_step:6d} | Loss: {loss_step:.4f} | γ: {scheduler.get_last_lr()[0]:.6f} | ∇: {gradient_norm:.4f}")
+            print(f"Step {optimizer_step:6d} | Loss: {loss_step:.4f} | γ: {learning_rate:.6f} | ∇: {gradient_norm:.4f}")
 
         # Logging results, averaged over the logging window and the processes
         if optimizer_step % steps_logging == 0:
@@ -338,20 +440,20 @@ def training(
                     "Informations/Steps Update"  : optimizer_step,
                     "Informations/Samples Seen"  : samples_seen,
                     "Informations/Gradient Norm" : gradient_norm,
-                    "Informations/Learning Rate" : scheduler.get_last_lr()[0],
+                    "Informations/Learning Rate" : learning_rate,
+                    "Informations/Training Time [min]" : time_training / 60,
                 })
 
-        # Validation, on the same days each time with a larger ensemble, and saving the best models
+        # Validation, on the same days and with the same noise each time, and saving the best models
         stop = False
-        if optimizer_step % steps_validation == 0:
-            model.eval()
-            losses = [0.0, 0.0]
-            with torch.no_grad():
-                for batch in dataloader_validation:
-                    loss_surface, loss_ocean = forward_loss(model, batch, members_validation, device)
-                    losses[0] += loss_surface.item() / len(dataloader_validation)
-                    losses[1] += loss_ocean.item() / len(dataloader_validation)
-            model.train()
+        if time_budget is None:
+            is_validation = optimizer_step % steps_validation == 0
+        else:
+            is_validation = out_of_time or time_training >= 60 * minutes_validation * (len(losses_validation) + 1)
+
+        if is_validation:
+            losses     = validate(model, dataloader_validation, members_validation, device)
+            losses_fit = None if dataloader_fit is None else validate(model, dataloader_fit, members_validation, device)
 
             # The training loss of one batch is noisy, the mean since the last validation is what gets compared
             loss_training           = loss_training_window / updates_training_window
@@ -360,6 +462,7 @@ def training(
 
             if is_distributed:
                 losses        = [reduce_mean(loss, device) for loss in losses]
+                losses_fit    = None if losses_fit is None else [reduce_mean(loss, device) for loss in losses_fit]
                 loss_training = reduce_mean(loss_training, device)
 
             loss_validation = sum(losses)
@@ -369,11 +472,19 @@ def training(
                 # A job can stop during a validation, after logging the training loss of this same update
                 if optimizer_step >= update_logged:
                     wandb.log({
-                        "Validation/Loss"           : loss_validation,
-                        "Validation/CRPS Surface"   : losses[0],
-                        "Validation/CRPS Ocean"     : losses[1],
-                        "Informations/Steps Update" : optimizer_step,
+                        "Validation/Loss"                  : loss_validation,
+                        "Validation/CRPS Surface"          : losses[0],
+                        "Validation/CRPS Ocean"            : losses[1],
+                        "Informations/Steps Update"        : optimizer_step,
+                        "Informations/Training Time [min]" : time_training / 60,
                     })
+                    if losses_fit is not None:
+                        wandb.log({
+                            "Fit/Loss"                  : sum(losses_fit),
+                            "Fit/CRPS Surface"          : losses_fit[0],
+                            "Fit/CRPS Ocean"            : losses_fit[1],
+                            "Informations/Steps Update" : optimizer_step,
+                        })
 
                 if saving and loss_validation < loss_validation_best:
                     save(raw_model, config, run_path / "best-validation")
@@ -387,7 +498,7 @@ def training(
             stop = stopping_window is not None and has_stagnated(losses_validation, stopping_window, stopping_threshold)
 
         # Everything needed to resume from this exact update, also written at the very end to continue a finished run
-        is_last = stop or optimizer_step == steps_update
+        is_last = stop or out_of_time or optimizer_step == steps_update
         if saving and rank == 0 and (optimizer_step % steps_checkpoint == 0 or is_last):
             save(raw_model, config, run_path / "last")
             save_state(state_path, {
@@ -398,12 +509,18 @@ def training(
                 "losses_validation"    : losses_validation,
                 "loss_validation_best" : loss_validation_best,
                 "loss_training_best"   : loss_training_best,
+                "time_training"        : time_training,
             })
 
         if stop:
             if rank == 0:
                 wandb.log({"Informations/Stopped Early": 1, "Informations/Steps Update": optimizer_step})
             break
+
+        if out_of_time:
+            break
+
+        time_start = time.perf_counter()
 
     # Closing run
     wandb.finish()

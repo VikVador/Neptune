@@ -2,7 +2,9 @@ r"""Dataset and dataloaders of the latent states, encoded by the trained encoder
 
 __all__ = [
     "LatentDataset",
+    "compute_increments_std",
     "get_latent_dataloaders",
+    "load_increments_std",
 ]
 
 import numpy as np
@@ -47,13 +49,23 @@ class LatentDataset(Dataset):
         split        : Split of the latents, 'training', 'validation' or 'test'.
         input_states : Number of previous states N given as input.
         in_memory    : Whether to load all the latents of the split in memory, instead of reading each sample.
+        years        : Consecutive years of the split to keep, every year if None.
     """
 
-    def __init__(self, split: str, input_states: int = 2, in_memory: bool = False) -> None:
+    def __init__(
+        self,
+        split: str,
+        input_states: int = 2,
+        in_memory: bool = False,
+        years: list[int] | None = None,
+    ) -> None:
         super().__init__()
 
         # Security
         assert input_states > 0, f"ERROR - input_states must be positive, got {input_states}."
+        if years is not None:
+            consecutive_years = sorted(years) == list(range(min(years), max(years) + 1))
+            assert consecutive_years, f"ERROR - years must be consecutive, got {years}."
 
         self.input_states = input_states
 
@@ -68,6 +80,13 @@ class LatentDataset(Dataset):
 
         same = all(np.array_equal(latents[g].time.values, dates) for g in GROUPS)
         assert same, "ERROR - The dates of the latents differ between the encoders."
+
+        # Only the days of the years kept are read, so that a single year fits in memory
+        if years is not None:
+            kept = np.flatnonzero(np.isin(dates.astype("datetime64[Y]").astype(int) + 1970, years))
+            assert len(kept) > 0, f"ERROR - No day of the years {years} in the {split} split."
+            latents = {g: latents[g].isel(time=slice(kept[0], kept[-1] + 1)) for g in GROUPS}
+            dates = dates[kept[0] : kept[-1] + 1]
 
         self.latents = {g: latents[g].values if in_memory else latents[g].variable for g in GROUPS}
         self.dates = dates
@@ -137,11 +156,53 @@ class LatentDataset(Dataset):
         return z_s[:-1], z_o[:-1], z_f, _encode_date(self.dates[t + 1]), z_s[-1], z_o[-1]
 
 
+def compute_increments_std(group: str, days_step: int = 10) -> np.ndarray:
+    r"""Compute the standard deviation of the daily increments of the standardized latents of a group.
+
+    Arguments:
+        group     : Group of the latents, 'surface', 'ocean' or 'era5'.
+        days_step : Step between the days of the training split used, every day if 1.
+
+    Returns:
+        std : Standard deviation of each channel, and of each level for the ocean (C, [Z']).
+    """
+
+    # Security
+    assert days_step > 0, f"ERROR - days_step must be positive, got {days_step}."
+
+    dataset = LatentDataset("training", input_states=1)
+    increments = []
+    for t in dataset.indices[::days_step]:
+        z = dataset._read(group, t, t + 2)
+        increments.append((z[1] - z[0]).flatten(-2).numpy())
+
+    # Moments over the days and the grid, (days, C, [Z',] Y' X') → (C, [Z'])
+    increments = np.stack(increments)
+
+    return np.sqrt(np.mean(increments**2, axis=(0, increments.ndim - 1))).astype(np.float32)
+
+
+def load_increments_std(group: str) -> Tensor:
+    r"""Load the standard deviation of the daily increments of the standardized latents of a group.
+
+    Arguments:
+        group : Group of the latents, 'surface' or 'ocean'.
+
+    Returns:
+        std : Standard deviation of each channel, and of each level for the ocean (C, [Z',] 1, 1).
+    """
+
+    std = xr.open_zarr(PATH_LATENTS / group / "statistics-increments.zarr")[group].values
+
+    return torch.from_numpy(std)[..., None, None]
+
+
 def get_latent_dataloaders(
     batch_size: int,
     num_workers: int,
     input_states: int = 2,
     in_memory: bool = False,
+    years_training: list[int] | None = None,
     samples_validation: int | None = None,
     rank: int = 0,
     world_size: int = 1,
@@ -155,6 +216,7 @@ def get_latent_dataloaders(
         num_workers        : Number of worker processes for data loading.
         input_states       : Number of previous states N given as input.
         in_memory          : Whether to load the training latents in memory.
+        years_training     : Consecutive years of the training split to keep, every year if None.
         samples_validation : Number of samples of a fixed validation over all the GPUs (every sample if None).
         rank               : Global rank of the current process (distributed mode).
         world_size         : Total number of processes (distributed mode).
@@ -168,7 +230,7 @@ def get_latent_dataloaders(
     """
 
     datasets = [
-        LatentDataset("training", input_states, in_memory),
+        LatentDataset("training", input_states, in_memory, years_training),
         LatentDataset("validation", input_states),
         LatentDataset("test", input_states),
     ]

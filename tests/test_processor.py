@@ -183,3 +183,32 @@ def test_processor_ocean_columns(variant: str) -> None:
     assert processor.tokens == [Y * X, Y * X]
     assert z_out_s.shape == (2, 3, C_S, Y, X) and z_out_o.shape == (2, 3, C_O, Z, Y, X)
     assert torch.equal(z_out_o, z_inp_o[:, -1:].expand_as(z_out_o))
+
+
+def test_processor_increments_scale() -> None:
+    r"""Determines if the increments are scaled channel by channel, and the scales saved with the weights."""
+
+    torch.manual_seed(0)
+    processor = Processor(variant="joint", **{**CONFIG, "increments_scale": True}).eval()
+    for p in (*processor.out_surface.parameters(), *processor.out_ocean.parameters()):
+        torch.nn.init.normal_(p)
+
+    z_inp_s, z_inp_o, z_f, date = _inputs(1)
+    with torch.no_grad():
+        torch.manual_seed(1)
+        z_s, z_o = processor(z_inp_s, z_inp_o, z_f, date)
+        processor.scale_surface.fill_(2.0)
+        processor.scale_ocean.fill_(3.0)
+        torch.manual_seed(1)
+        z_s_scaled, z_o_scaled = processor(z_inp_s, z_inp_o, z_f, date)
+
+    assert torch.allclose(z_s_scaled - z_inp_s[:, -1:], 2 * (z_s - z_inp_s[:, -1:]), atol=1e-5)
+    assert torch.allclose(z_o_scaled - z_inp_o[:, -1:], 3 * (z_o - z_inp_o[:, -1:]), atol=1e-5)
+    assert {"scale_surface", "scale_ocean"} <= set(processor.state_dict())
+
+
+def test_processor_increments_scale_without_increments() -> None:
+    r"""Determines if scaling the increments of a processor forecasting the states is refused."""
+
+    with pytest.raises(AssertionError):
+        Processor(variant="joint", **{**CONFIG, "increments": False, "increments_scale": True})
