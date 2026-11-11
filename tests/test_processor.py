@@ -3,7 +3,11 @@ r"""Tests for neptune.model.processor."""
 import pytest
 import torch
 
-from neptune.model.processor import MultiheadCrossAttention, Processor
+from azula.nn.dit import DiTBlock
+from collections.abc import Callable
+
+from neptune.model.fgn import _positions
+from neptune.model.processor import MultiheadCrossAttention, Processor, _attend
 
 N, C_S, C_O, C_F, D_D = 2, 4, 8, 3, 2
 Z, Y, X = 2, 3, 4
@@ -212,3 +216,63 @@ def test_processor_increments_scale_without_increments() -> None:
 
     with pytest.raises(AssertionError):
         Processor(variant="joint", **{**CONFIG, "increments": False, "increments_scale": True})
+
+
+@pytest.mark.parametrize(
+    "kind, shift, linked",
+    [
+        ("level", False, lambda lv, y, x: lv == 1),
+        ("column", False, lambda lv, y, x: (y == 1) & (x == 2)),
+        ("window", False, lambda lv, y, x: (lv == 1) & (y < 2) & (x >= 2)),
+        ("window", True, lambda lv, y, x: (lv == 1) & (y >= 1) & (y < 3) & (x >= 1) & (x < 3)),
+    ],
+)
+def test_attend_locality(kind: str, shift: bool, linked: Callable) -> None:
+    r"""Determines if a token only changes the tokens of its level, of its column or of its window."""
+
+    torch.manual_seed(0)
+    levels, grid = 3, (4, 4)
+    block = DiTBlock(16, mod_features=4, pos_channels=3, attention_heads=2, rope=True).eval()
+    positions = _positions((levels, *grid)).float()
+    h, mod = torch.randn(1, levels * 16, 16), torch.randn(1, 4)
+
+    # Perturbing the token of level 1 at (y, x) = (1, 2)
+    h_bis = h.clone()
+    h_bis[0, 16 + 4 * 1 + 2] += 1.0
+    with torch.no_grad():
+        y = _attend(block, h, mod, positions, levels, grid, kind, window=2, shift=shift)
+        y_bis = _attend(block, h_bis, mod, positions, levels, grid, kind, window=2, shift=shift)
+
+    changed = (y - y_bis).abs().amax(dim=-1)[0].view(levels, *grid) > 1e-6
+    lv, yy, xx = torch.meshgrid(*(torch.arange(n) for n in (levels, *grid)), indexing="ij")
+    assert torch.equal(changed, linked(lv, yy, xx))
+
+
+@pytest.mark.parametrize("attention", ["axial", "window"])
+def test_processor_factorized_attention(attention: str) -> None:
+    r"""Determines if a joint processor with a factorized attention gives forecasts of the right shapes and gradients."""
+
+    torch.manual_seed(0)
+    config = {**CONFIG, "shape_ocean": (Z, 4, 4), "attention": attention, "window_size": 2}
+    processor = Processor(variant="joint", **config)
+    inputs = (
+        torch.randn(2, N, C_S, 4, 4),
+        torch.randn(2, N, C_O, Z, 4, 4),
+        torch.randn(2, C_F, 4, 4),
+        torch.randn(2, D_D),
+    )
+
+    z_out_s, z_out_o = processor(*inputs, members=3)
+    (z_out_s.mean() + z_out_o.mean()).backward()
+
+    assert z_out_s.shape == (2, 3, C_S, 4, 4) and z_out_o.shape == (2, 3, C_O, Z, 4, 4)
+    assert all(p.grad is not None for p in processor.parameters())
+
+
+def test_processor_factorized_attention_refused() -> None:
+    r"""Determines if a factorized attention is refused with ocean columns or a grid not divisible by the windows."""
+
+    with pytest.raises(AssertionError):
+        Processor(variant="joint", **{**CONFIG, "attention": "axial", "ocean_columns": True})
+    with pytest.raises(AssertionError):
+        Processor(variant="joint", **{**CONFIG, "attention": "window", "window_size": 2})

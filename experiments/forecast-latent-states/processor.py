@@ -256,9 +256,10 @@ def training(
     # The Weights & Biases run is named after the architecture, the jobs of a same training sharing its name
     previous_name = None if checkpoint_name is None else Path(checkpoint_name).parts[0]
     # The target is the state (z), the increment (dz) or the increment scaled by its daily std (dzs)
+    attention     = {"global": "", "axial": "_axial", "window": f"_win{config.get('window_size', 8)}"}[config.get("attention", "global")]
     target        = "dzs" if config.get("increments_scale") else "dz" if config.get("increments", True) else "z"
     years         = "" if years_training is None else f"_y{min(years_training)}" + ("" if len(years_training) == 1 else f"-{max(years_training)}")
-    run_name      = generate_run_name(f"PRO_{model.variant}_hc{config.get('hid_channels', 1024)}_hb{config.get('hid_blocks', 16)}_ff{config.get('ffn_factor', 4)}{'_col' if config.get('ocean_columns') else ''}_{target}{years}", previous_name, get_run_id())
+    run_name      = generate_run_name(f"PRO_{model.variant}_hc{config.get('hid_channels', 1024)}_hb{config.get('hid_blocks', 16)}_ff{config.get('ffn_factor', 4)}{'_col' if config.get('ocean_columns') else ''}{attention}_{target}{years}", previous_name, get_run_id())
     run_path      = PATH_MODELS / run_name
 
     # A job restarted after a crash or a time limit always resumes exactly where its run stopped

@@ -23,6 +23,88 @@ from typing import Any
 from neptune.model.fgn import _positions
 
 
+def _attend(
+    block: nn.Module,
+    h: Tensor,
+    mod: Tensor,
+    positions: Tensor,
+    levels: int,
+    grid: Sequence[int],
+    kind: str,
+    window: int = 8,
+    shift: bool = False,
+) -> Tensor:
+    r"""Apply a block whose attention only links the tokens of a level, of a column or of a square window.
+
+    Arguments:
+        block     : Modulated DiT block.
+        h         : Tokens of every level on the same grid, level after level (B, Lv * Y' * X', C).
+        mod       : Modulation vector (B, D).
+        positions : Positions (level, latitude, longitude) of the tokens (Lv * Y' * X', 3).
+        levels    : Number of levels Lv.
+        grid      : Horizontal grid (Y', X').
+        kind      : 'level' (a whole level), 'column' (the Lv tokens of a column) or 'window' (a square of a level).
+        window    : Side W of the square windows, in tokens.
+        shift     : Whether the windows are shifted by half a side, so that information crosses their edges.
+
+    Returns:
+        h : Updated tokens (B, Lv * Y' * X', C).
+    """
+
+    y, x = grid
+    batch = len(h)
+    h = h.unflatten(1, (levels, y, x))
+    pos = positions.unflatten(0, (levels, y, x))
+
+    def apply(tokens: Tensor, pos: Tensor, mask: Tensor | None = None) -> Tensor:
+        r"""Apply the block to groups of tokens, each group attending to itself only.
+
+        Arguments:
+            tokens : Groups of tokens (B, G, L, C).
+            pos    : Positions of the tokens of each group (G, L, 3).
+            mask   : Attention mask of each group (G, 1, L, L).
+
+        Returns:
+            tokens : Updated groups of tokens (B, G, L, C).
+        """
+
+        # The groups join the batch, as the fused attention kernels only take one batch axis
+        groups = tokens.shape[1]
+        mask = None if mask is None else mask.repeat(batch, 1, 1, 1)
+        tokens = block(
+            tokens.flatten(0, 1),
+            mod.repeat_interleave(groups, dim=0),
+            pos=pos.repeat(batch, 1, 1),
+            mask=mask,
+        )
+
+        return tokens.unflatten(0, (batch, groups))
+
+    if kind == "level":
+        h = apply(h.flatten(2, 3), pos.flatten(1, 2))
+        return h.flatten(1, 2)
+
+    if kind == "column":
+        h = apply(h.permute(0, 2, 3, 1, 4).flatten(1, 2), pos.permute(1, 2, 0, 3).flatten(0, 1))
+        return h.unflatten(1, (y, x)).permute(0, 3, 1, 2, 4).flatten(1, 3)
+
+    # Shifted windows wrap around the grid, the tokens brought from the other edge being masked out
+    s = window // 2 if shift else 0
+    h, pos = h.roll((-s, -s), dims=(2, 3)), pos.roll((-s, -s), dims=(1, 2))
+    h = rearrange(h, "B L (m W) (n V) C -> B (L m n) (W V) C", W=window, V=window)
+    pos = rearrange(pos, "L (m W) (n V) P -> (L m n) (W V) P", W=window, V=window)
+
+    distance = (pos[:, None, :, 1:] - pos[:, :, None, 1:]).abs()
+    mask = (distance < window).all(dim=-1)[:, None]
+
+    h = apply(h, pos, mask)
+    h = rearrange(
+        h, "B (L m n) (W V) C -> B L (m W) (n V) C", L=levels, m=y // window, W=window, V=window
+    )
+
+    return h.roll((s, s), dims=(2, 3)).flatten(1, 3)
+
+
 class MultiheadCrossAttention(nn.Module):
     r"""Creates a multi-head cross-attention layer, the tokens attending to context tokens.
 
@@ -206,6 +288,9 @@ class Processor(nn.Module):
         hid_channels        : Number of hidden channels C_h of the tokens.
         hid_blocks           : Number of transformer blocks (in each transformer for 'cross' and 'triple').
         attention_heads      : Number of attention heads H.
+        attention            : Tokens linked by the attention of 'joint': 'global' (all), 'axial' (a level, then a
+                               column, alternately) or 'window' (a square window of a level, then a column).
+        window_size          : Side of the square windows of 'window', in tokens.
         kwargs               : Keyword arguments of the blocks (ffn_factor, dropout, rope, ...).
     """
 
@@ -225,6 +310,8 @@ class Processor(nn.Module):
         hid_channels: int = 1024,
         hid_blocks: int = 16,
         attention_heads: int = 8,
+        attention: str = "global",
+        window_size: int = 8,
         **kwargs: Any,
     ) -> None:
         super().__init__()
@@ -235,12 +322,25 @@ class Processor(nn.Module):
                 f"ERROR - variant must be 'joint', 'cross' or 'triple', got {variant}."
             )
         assert increments or not increments_scale, "ERROR - increments_scale needs increments."
+        if attention not in ("global", "axial", "window"):
+            raise ValueError(
+                f"ERROR - attention must be 'global', 'axial' or 'window', got {attention}."
+            )
+        factorized = attention != "global"
+        assert not factorized or (variant == "joint" and not ocean_columns), (
+            "ERROR - A factorized attention needs the 'joint' variant with one token per ocean level."
+        )
+        assert attention != "window" or all(n % window_size == 0 for n in shape_ocean[1:]), (
+            f"ERROR - The grid {shape_ocean[1:]} must be divisible by window_size, got {window_size}."
+        )
 
         self.variant = variant
         self.mod_features = mod_features
         self.date_features = date_features
         self.increments = increments
         self.increments_scale = increments_scale
+        self.attention = attention
+        self.window_size = window_size
         self.shape_ocean = list(shape_ocean)
         self.shape_surface = self.shape_ocean[1:]
         self.ocean_columns = ocean_columns
@@ -402,8 +502,25 @@ class Processor(nn.Module):
         else:
             h = torch.cat([h, f], dim=1)
             positions = torch.cat([self.positions, self.positions_era5])
-            for block in self.blocks:
-                h = block(h, mod, pos=positions)
+            levels = self.shape_ocean[0] + 2
+            for i, block in enumerate(self.blocks):
+                if self.attention == "global":
+                    h = block(h, mod, pos=positions)
+                    continue
+
+                # Horizontal blocks alternate with column blocks, the windows being shifted every other time
+                kind = "column" if i % 2 else "level" if self.attention == "axial" else "window"
+                h = _attend(
+                    block,
+                    h,
+                    mod,
+                    positions,
+                    levels,
+                    self.shape_surface,
+                    kind,
+                    self.window_size,
+                    shift=(i // 2) % 2 == 1,
+                )
             h = h[:, : sum(self.tokens)]
 
         a, b = self.out_ada_zero(mod)
