@@ -31,10 +31,10 @@ def _attend(
     levels: int,
     grid: Sequence[int],
     kind: str,
-    window: int = 8,
+    window: int | Sequence[int] = 8,
     shift: bool = False,
 ) -> Tensor:
-    r"""Apply a block whose attention only links the tokens of a level, of a column or of a square window.
+    r"""Apply a block whose attention only links the tokens of a level, of a column or of a window.
 
     Arguments:
         block     : Modulated DiT block.
@@ -43,8 +43,8 @@ def _attend(
         positions : Positions (level, latitude, longitude) of the tokens (Lv * Y' * X', 3).
         levels    : Number of levels Lv.
         grid      : Horizontal grid (Y', X').
-        kind      : 'level' (a whole level), 'column' (the Lv tokens of a column) or 'window' (a square of a level).
-        window    : Side W of the square windows, in tokens.
+        kind      : 'level' (a whole level), 'column' (the Lv tokens of a column) or 'window' (a window of a level).
+        window    : Sides (W_y, W_x) of the windows, in tokens, or W for square windows.
         shift     : Whether the windows are shifted by half a side, so that information crosses their edges.
 
     Returns:
@@ -89,20 +89,19 @@ def _attend(
         return h.unflatten(1, (y, x)).permute(0, 3, 1, 2, 4).flatten(1, 3)
 
     # Shifted windows wrap around the grid, the tokens brought from the other edge being masked out
-    s = window // 2 if shift else 0
-    h, pos = h.roll((-s, -s), dims=(2, 3)), pos.roll((-s, -s), dims=(1, 2))
-    h = rearrange(h, "B L (m W) (n V) C -> B (L m n) (W V) C", W=window, V=window)
-    pos = rearrange(pos, "L (m W) (n V) P -> (L m n) (W V) P", W=window, V=window)
+    wy, wx = (window, window) if isinstance(window, int) else window
+    sy, sx = (wy // 2, wx // 2) if shift else (0, 0)
+    h, pos = h.roll((-sy, -sx), dims=(2, 3)), pos.roll((-sy, -sx), dims=(1, 2))
+    h = rearrange(h, "B L (m W) (n V) C -> B (L m n) (W V) C", W=wy, V=wx)
+    pos = rearrange(pos, "L (m W) (n V) P -> (L m n) (W V) P", W=wy, V=wx)
 
     distance = (pos[:, None, :, 1:] - pos[:, :, None, 1:]).abs()
-    mask = (distance < window).all(dim=-1)[:, None]
+    mask = (distance < torch.tensor([wy, wx], device=distance.device)).all(dim=-1)[:, None]
 
     h = apply(h, pos, mask)
-    h = rearrange(
-        h, "B (L m n) (W V) C -> B L (m W) (n V) C", L=levels, m=y // window, W=window, V=window
-    )
+    h = rearrange(h, "B (L m n) (W V) C -> B L (m W) (n V) C", L=levels, m=y // wy, W=wy, V=wx)
 
-    return h.roll((s, s), dims=(2, 3)).flatten(1, 3)
+    return h.roll((sy, sx), dims=(2, 3)).flatten(1, 3)
 
 
 class MultiheadCrossAttention(nn.Module):
@@ -290,7 +289,7 @@ class Processor(nn.Module):
         attention_heads      : Number of attention heads H.
         attention            : Tokens linked by the attention of 'joint': 'global' (all), 'axial' (a level, then a
                                column, alternately) or 'window' (a square window of a level, then a column).
-        window_size          : Side of the square windows of 'window', in tokens.
+        window_size          : Sides (W_y, W_x) of the windows of 'window', in tokens, or W for square windows.
         kwargs               : Keyword arguments of the blocks (ffn_factor, dropout, rope, ...).
     """
 
@@ -311,7 +310,7 @@ class Processor(nn.Module):
         hid_blocks: int = 16,
         attention_heads: int = 8,
         attention: str = "global",
-        window_size: int = 8,
+        window_size: int | Sequence[int] = 8,
         **kwargs: Any,
     ) -> None:
         super().__init__()
@@ -330,7 +329,10 @@ class Processor(nn.Module):
         assert not factorized or (variant == "joint" and not ocean_columns), (
             "ERROR - A factorized attention needs the 'joint' variant with one token per ocean level."
         )
-        assert attention != "window" or all(n % window_size == 0 for n in shape_ocean[1:]), (
+        sides = [window_size] * 2 if isinstance(window_size, int) else list(window_size)
+        assert attention != "window" or all(
+            n % w == 0 for n, w in zip(shape_ocean[1:], sides, strict=True)
+        ), (
             f"ERROR - The grid {shape_ocean[1:]} must be divisible by window_size, got {window_size}."
         )
 
@@ -340,7 +342,7 @@ class Processor(nn.Module):
         self.increments = increments
         self.increments_scale = increments_scale
         self.attention = attention
-        self.window_size = window_size
+        self.window_size = window_size if isinstance(window_size, int) else tuple(window_size)
         self.shape_ocean = list(shape_ocean)
         self.shape_surface = self.shape_ocean[1:]
         self.ocean_columns = ocean_columns

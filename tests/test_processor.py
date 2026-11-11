@@ -276,3 +276,24 @@ def test_processor_factorized_attention_refused() -> None:
         Processor(variant="joint", **{**CONFIG, "attention": "axial", "ocean_columns": True})
     with pytest.raises(AssertionError):
         Processor(variant="joint", **{**CONFIG, "attention": "window", "window_size": 2})
+
+
+def test_attend_rectangular_window() -> None:
+    r"""Determines if a token only changes the tokens of its rectangular window."""
+
+    torch.manual_seed(0)
+    levels, grid = 2, (4, 6)
+    block = DiTBlock(16, mod_features=4, pos_channels=3, attention_heads=2, rope=True).eval()
+    positions = _positions((levels, *grid)).float()
+    h, mod = torch.randn(1, levels * 24, 16), torch.randn(1, 4)
+
+    # Perturbing the token of level 0 at (y, x) = (1, 4), in the window y < 2 and x >= 3
+    h_bis = h.clone()
+    h_bis[0, 6 * 1 + 4] += 1.0
+    with torch.no_grad():
+        y = _attend(block, h, mod, positions, levels, grid, "window", window=(2, 3))
+        y_bis = _attend(block, h_bis, mod, positions, levels, grid, "window", window=(2, 3))
+
+    changed = (y - y_bis).abs().amax(dim=-1)[0].view(levels, *grid) > 1e-6
+    lv, yy, xx = torch.meshgrid(*(torch.arange(n) for n in (levels, *grid)), indexing="ij")
+    assert torch.equal(changed, (lv == 0) & (yy < 2) & (xx >= 3))
