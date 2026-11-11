@@ -8,7 +8,7 @@ Cluster:
 
 Checkpoints:
     "surface" : ["ENC_surface_lc32_tk2304__1613/best-validation"]
-    "ocean"   : ["ENC_ocean_lc256_tk13824__9104/provisional-2026-11-09"]
+    "ocean"   : ["ENC_ocean_lc256_tk13824__9104/best-validation"]
     "era5"    : ["ENC_era5_lc32_tk2304__5729/best-validation"]
 
 Encoding:

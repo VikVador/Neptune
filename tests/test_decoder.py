@@ -1,0 +1,56 @@
+r"""Tests of the decoders and of their loss."""
+
+import pytest
+import torch
+
+from neptune.loss import loss_mse_levels
+from neptune.model.decoders import Decoder
+
+
+@pytest.mark.parametrize("group, shape", [("surface", (2, 4, 6)), ("ocean", (2, 4, 4, 6))])
+def test_decoder_shapes(
+    group: str, shape: tuple[int, ...], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    r"""Determines if a decoder maps a latent grid to a state of the grid of its group, in float32."""
+
+    import neptune.model.decoders as decoders
+
+    channels = 3 if group == "surface" else 5
+    monkeypatch.setitem(
+        decoders.GROUPS, group, (["v"] * channels, shape[1:] if group == "ocean" else shape[1:])
+    )
+
+    spatial = len(shape) - 1
+    decoder = Decoder(
+        group, lat_channels=shape[0], hid_channels=[4, 8], hid_blocks=[1, 1], stride=2
+    )
+    z = torch.randn(2, shape[0], *[n // 2 for n in shape[1:]])
+
+    x = decoder(z)
+
+    assert x.shape == (2, channels, *shape[1:]) and x.dtype == torch.float32
+    assert decoder.shape == [n // 2 for n in shape[1:]] and len(decoder.shape) == spatial
+
+
+def test_loss_mse_levels_typical() -> None:
+    r"""Determines if each level weighs the same, whatever its number of sea points."""
+
+    x = torch.zeros(1, 1, 2, 2, 2)
+    x_pred = torch.ones(1, 1, 2, 2, 2)
+    x_pred[:, :, 1] = 3.0
+    mask = torch.ones(1, 2, 2, 2)
+    mask[:, 1, 1:] = 0.0
+
+    # Level 0: error 1 on 4 points, level 1: error 9 on 2 points, the mean of the two levels being 5
+    assert torch.isclose(loss_mse_levels(x, x_pred, mask), torch.tensor(5.0))
+
+
+def test_loss_mse_levels_land_level() -> None:
+    r"""Determines if a level without any sea point is left out of the mean."""
+
+    x = torch.zeros(1, 1, 2, 2, 2)
+    x_pred = torch.full((1, 1, 2, 2, 2), 2.0)
+    mask = torch.ones(1, 2, 2, 2)
+    mask[:, 1] = 0.0
+
+    assert torch.isclose(loss_mse_levels(x, x_pred, mask), torch.tensor(4.0))

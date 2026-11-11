@@ -3,6 +3,7 @@ r"""Training losses."""
 __all__ = [
     "loss_crps",
     "loss_crps_rollout",
+    "loss_mse_levels",
 ]
 
 from albus.metrics import continuous_ranked_probability_score
@@ -119,3 +120,22 @@ def loss_crps_rollout(
         loss_ocean += weight * crps_o
 
     return loss_surface, loss_ocean
+
+
+def loss_mse_levels(x: Tensor, x_pred: Tensor, mask: Tensor) -> Tensor:
+    r"""Compute the mean squared error over the sea of each variable and level, then average them.
+
+    Arguments:
+        x      : True states (B, C, [Z,] Y, X).
+        x_pred : Predicted states (B, C, [Z,] Y, X).
+        mask   : Land/sea mask, 1 on sea (1, [Z,] Y, X).
+
+    Returns:
+        loss : Mean squared error, each variable and level weighing the same, whatever its number of sea points.
+    """
+
+    sea = mask.sum(dim=(-2, -1))
+    mse = ((x_pred - x).square() * mask).sum(dim=(-2, -1)) / sea.clamp(min=1)
+
+    # A level without any sea point is left out, instead of counting as a perfect level
+    return mse[..., sea[0] > 0].mean()

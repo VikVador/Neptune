@@ -1,6 +1,7 @@
 r"""Dataset and dataloaders of the latent states, encoded by the trained encoders, to train the latent processor."""
 
 __all__ = [
+    "DecoderDataset",
     "LatentDataset",
     "compute_increments_std",
     "get_latent_dataloaders",
@@ -17,12 +18,23 @@ from torch.utils.data import DataLoader, Dataset, Subset
 from torch.utils.data.distributed import DistributedSampler
 
 from neptune.config import PATH_LATENTS
+from neptune.data import DATASET_DATES_TEST, DATASET_DATES_TRAINING, DATASET_DATES_VALIDATION
+from neptune.data.dataset import NeptuneDataset
 
 # fmt: off
 #
 # ----- Encoders of the latents, the states forecasted and the forcing
 #
 GROUPS = ("surface", "ocean", "era5")
+
+#
+# ----- First and last dates of each split, as encoded into latents
+#
+SPLITS = {
+    "training"   : DATASET_DATES_TRAINING,
+    "validation" : DATASET_DATES_VALIDATION,
+    "test"       : DATASET_DATES_TEST,
+}
 # fmt: on
 
 
@@ -154,6 +166,65 @@ class LatentDataset(Dataset):
         z_f = self._read("era5", t + 1, t + 2)[0]
 
         return z_s[:-1], z_o[:-1], z_f, _encode_date(self.dates[t + 1]), z_s[-1], z_o[-1]
+
+
+class DecoderDataset(Dataset):
+    r"""Creates a dataset pairing the standardized latents of a group with its standardized states of the same day.
+
+    Arguments:
+        split : Split of the latents, 'training', 'validation' or 'test'.
+        group : Group of variables, 'surface' or 'ocean'.
+    """
+
+    def __init__(self, split: str, group: str) -> None:
+        super().__init__()
+
+        # Security
+        assert group in ("surface", "ocean"), (
+            f"ERROR - group must be 'surface' or 'ocean', got {group}."
+        )
+
+        self.group = group
+        self.states = NeptuneDataset(*SPLITS[split], input_states=1, output_states=0, group=group)
+        self.latents = xr.open_zarr(PATH_LATENTS / group / f"{split}.zarr", chunks=None)[group]
+
+        # The latents were encoded from the same days, in the same order
+        days = [self.states.dates[i] for i in self.states.windows]
+        dates = [str(d)[:10] for d in self.latents.time.values]
+        assert dates == days, (
+            f"ERROR - The days of the {group} latents differ from the days of the {split} states."
+        )
+
+        statistics = xr.open_zarr(PATH_LATENTS / group / "statistics.zarr")[group].values
+        shape = (-1,) + (1,) * (self.latents.ndim - 2)
+        self.mean = torch.from_numpy(statistics[0]).view(shape)
+        self.std = torch.from_numpy(statistics[1]).view(shape)
+        self.latents = self.latents.variable
+
+    def __len__(self) -> int:
+        r"""Return the number of days.
+
+        Returns:
+            length : Number of days with a latent and a state.
+        """
+
+        return len(self.states)
+
+    def __getitem__(self, i: int) -> tuple[Tensor, Tensor]:
+        r"""Return the standardized latent and the standardized state of the i-th day.
+
+        Arguments:
+            i : Index of the day.
+
+        Returns:
+            z : Standardized latent (C_z, [Z',] Y', X').
+            x : Standardized state (C, [Z,] Y, X).
+        """
+
+        z = torch.from_numpy(np.asarray(self.latents[i], dtype=np.float32))
+        x_s, x_o, *_ = self.states[i]
+
+        return (z - self.mean) / self.std, (x_s if self.group == "surface" else x_o)[0]
 
 
 def compute_increments_std(group: str, days_step: int = 10) -> np.ndarray:
