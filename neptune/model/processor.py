@@ -290,6 +290,7 @@ class Processor(nn.Module):
         attention            : Tokens linked by the attention of 'joint': 'global' (all), 'axial' (a level, then a
                                column, alternately) or 'window' (a square window of a level, then a column).
         window_size          : Sides (W_y, W_x) of the windows of 'window', in tokens, or W for square windows.
+        absolute_positions   : Whether a sine embedding of the absolute position is added to each token.
         kwargs               : Keyword arguments of the blocks (ffn_factor, dropout, rope, ...).
     """
 
@@ -311,6 +312,7 @@ class Processor(nn.Module):
         attention_heads: int = 8,
         attention: str = "global",
         window_size: int | Sequence[int] = 8,
+        absolute_positions: bool = True,
         **kwargs: Any,
     ) -> None:
         super().__init__()
@@ -368,12 +370,14 @@ class Processor(nn.Module):
             )
 
         # Absolute positional embedding, as in the DiT of azula
-        self.pos_embedding = nn.Sequential(
-            SineEncoding(hid_channels, omega=1e2),
-            Rearrange("... P C -> ... (P C)"),
-            nn.Linear(3 * hid_channels, hid_channels, bias=False),
-        )
-        self.pos_embedding[-1].weight.data.mul_(1e-2)
+        self.pos_embedding = None
+        if absolute_positions:
+            self.pos_embedding = nn.Sequential(
+                SineEncoding(hid_channels, omega=1e2),
+                Rearrange("... P C -> ... (P C)"),
+                nn.Linear(3 * hid_channels, hid_channels, bias=False),
+            )
+            self.pos_embedding[-1].weight.data.mul_(1e-2)
 
         # 'cross': ERA5 tokens in their own transformer, read by the state blocks (cross-attention)
         # 'joint': all the tokens in a single sequence, with full self-attention in every block
@@ -465,8 +469,10 @@ class Processor(nn.Module):
             ],
             dim=1,
         )
-        h = h + self.pos_embedding(self.positions)
-        f = self.in_era5(z_f.flatten(2).transpose(1, 2)) + self.pos_embedding(self.positions_era5)
+        f = self.in_era5(z_f.flatten(2).transpose(1, 2))
+        if self.pos_embedding is not None:
+            h = h + self.pos_embedding(self.positions)
+            f = f + self.pos_embedding(self.positions_era5)
 
         # Each state block reads the ERA5 tokens output by the ERA5 block of the same depth
         if self.variant == "cross":

@@ -297,3 +297,16 @@ def test_attend_rectangular_window() -> None:
     changed = (y - y_bis).abs().amax(dim=-1)[0].view(levels, *grid) > 1e-6
     lv, yy, xx = torch.meshgrid(*(torch.arange(n) for n in (levels, *grid)), indexing="ij")
     assert torch.equal(changed, (lv == 0) & (yy < 2) & (xx >= 3))
+
+
+def test_processor_without_absolute_positions() -> None:
+    r"""Determines if a processor without absolute positions has no embedding and still gives forecasts and gradients."""
+
+    torch.manual_seed(0)
+    processor = Processor(variant="joint", **{**CONFIG, "absolute_positions": False})
+    z_out_s, z_out_o = processor(*_inputs(2), members=2)
+    (z_out_s.mean() + z_out_o.mean()).backward()
+
+    assert processor.pos_embedding is None
+    assert z_out_s.shape == (2, 2, C_S, Y, X) and z_out_o.shape == (2, 2, C_O, Z, Y, X)
+    assert all(p.grad is not None for p in processor.parameters())
