@@ -3,11 +3,17 @@ r"""Tests for neptune.model.processor."""
 import pytest
 import torch
 
-from azula.nn.dit import DiTBlock
+from azula.nn.attention import MultiheadSelfAttention
 from collections.abc import Callable
 
 from neptune.model.fgn import _positions
-from neptune.model.processor import MultiheadCrossAttention, Processor, _attend
+from neptune.model.processor import (
+    GroupedDiTBlock,
+    GroupedSelfAttention,
+    MultiheadCrossAttention,
+    Processor,
+    _attend,
+)
 
 N, C_S, C_O, C_F, D_D = 2, 4, 8, 3, 2
 Z, Y, X = 2, 3, 4
@@ -232,7 +238,9 @@ def test_attend_locality(kind: str, shift: bool, linked: Callable) -> None:
 
     torch.manual_seed(0)
     levels, grid = 3, (4, 4)
-    block = DiTBlock(16, mod_features=4, pos_channels=3, attention_heads=2, rope=True).eval()
+    block = GroupedDiTBlock(
+        16, mod_features=4, pos_channels=3, attention_heads=2, rope=True
+    ).eval()
     positions = _positions((levels, *grid)).float()
     h, mod = torch.randn(1, levels * 16, 16), torch.randn(1, 4)
 
@@ -283,7 +291,9 @@ def test_attend_rectangular_window() -> None:
 
     torch.manual_seed(0)
     levels, grid = 2, (4, 6)
-    block = DiTBlock(16, mod_features=4, pos_channels=3, attention_heads=2, rope=True).eval()
+    block = GroupedDiTBlock(
+        16, mod_features=4, pos_channels=3, attention_heads=2, rope=True
+    ).eval()
     positions = _positions((levels, *grid)).float()
     h, mod = torch.randn(1, levels * 24, 16), torch.randn(1, 4)
 
@@ -310,3 +320,22 @@ def test_processor_without_absolute_positions() -> None:
     assert processor.pos_embedding is None
     assert z_out_s.shape == (2, 2, C_S, Y, X) and z_out_o.shape == (2, 2, C_O, Z, Y, X)
     assert all(p.grad is not None for p in processor.parameters())
+
+
+@pytest.mark.parametrize("groups", [(), (3,)])
+def test_grouped_self_attention_typical(groups: tuple[int, ...]) -> None:
+    r"""Determines if the grouped self-attention gives the outputs of azula's with the positions of every sample."""
+
+    torch.manual_seed(0)
+    reference = MultiheadSelfAttention(16, pos_channels=3, attention_heads=2, rope=True)
+    grouped = GroupedSelfAttention(16, pos_channels=3, attention_heads=2, rope=True)
+    grouped.load_state_dict(reference.state_dict())
+
+    # Two samples, each made of the groups of tokens, the groups sharing their positions across the samples
+    batch, tokens = 2, 5
+    x = torch.randn(batch * (groups[0] if groups else 1), tokens, 16)
+    pos = 10 * torch.randn(*groups, tokens, 3)
+    pos_samples = pos.repeat(batch, 1, 1) if groups else pos
+
+    with torch.no_grad():
+        assert torch.allclose(grouped(x, pos), reference(x, pos_samples), atol=1e-5)

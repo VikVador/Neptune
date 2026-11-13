@@ -2,6 +2,8 @@ r"""Latent processor, a stochastic transformer forecasting the next latent state
 
 __all__ = [
     "DiTCrossBlock",
+    "GroupedDiTBlock",
+    "GroupedSelfAttention",
     "MultiheadCrossAttention",
     "Processor",
 ]
@@ -10,7 +12,7 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-from azula.nn.attention import RoPEProjection, apply_rope
+from azula.nn.attention import MultiheadSelfAttention, RoPEProjection, apply_rope
 from azula.nn.dit import DiTBlock
 from azula.nn.layers import SineEncoding
 from azula.nn.utils import checkpoint
@@ -21,6 +23,96 @@ from torch import Tensor
 from typing import Any
 
 from neptune.model.fgn import _positions
+
+
+def _rotate(x: Tensor, cos: Tensor, sin: Tensor) -> Tensor:
+    r"""Rotate the pairs of channels of the queries or keys by their RoPE angles.
+
+    Arguments:
+        x   : Queries or keys (*, H, L, C).
+        cos : Cosines of the angles, broadcasting with (*, H, L, C / 2).
+        sin : Sines of the angles, broadcasting with (*, H, L, C / 2).
+
+    Returns:
+        x : Rotated queries or keys (*, H, L, C).
+    """
+
+    real, imag = x.unflatten(-1, (-1, 2)).unbind(-1)
+
+    return torch.stack((real * cos - imag * sin, real * sin + imag * cos), dim=-1).flatten(-2)
+
+
+class GroupedSelfAttention(MultiheadSelfAttention):
+    r"""Creates a multi-head self-attention layer whose groups of tokens share their positions across the batch.
+
+    Arguments:
+        channels : Number of channels C.
+        kwargs   : Keyword arguments of MultiheadSelfAttention (pos_channels, attention_heads, rope, ...).
+    """
+
+    def __init__(self, channels: int, **kwargs: Any) -> None:
+        super().__init__(channels, **kwargs)
+
+        # One fused kernel brings RoPE from 28 % to 7 % of a training step at width 2048, compiled here
+        # rather than at import, as a compiled function cannot be pickled with the module by dawgz
+        self.rotate = torch.compile(_rotate)
+
+    def forward(
+        self,
+        x: Tensor,
+        pos: Tensor | None = None,
+        mask: Tensor | None = None,
+    ) -> Tensor:
+        r"""Attend between the tokens of each group.
+
+        Arguments:
+            x    : Tokens, the samples of the batch then the groups (B * G, L, C), or (B, L, C) for a single group.
+            pos  : Positions of the tokens of each group (G, L, P), or (L, P) for a single group.
+            mask : Attention mask, broadcasting with (B * G, H, L, L).
+
+        Returns:
+            y : Output tokens (B * G, L, C).
+        """
+
+        q, k, v = rearrange(self.qkv_proj(x), "... L (n H C) -> n ... H L C", n=3, H=self.heads)
+        q, k = self.qk_norm(q), self.qk_norm(k)
+
+        # The angles are computed once per group and broadcast over the samples, without float32 copies of q and k
+        if self.theta_proj is not None:
+            theta = rearrange(
+                self.theta_proj(pos.float()), "... L (H C) -> ... H L C", H=self.heads
+            )
+            cos, sin = torch.cos(theta).to(q.dtype), torch.sin(theta).to(q.dtype)
+            groups = pos.shape[:-2]
+            q = self.rotate(q.unflatten(0, (-1, *groups)), cos, sin).flatten(0, len(groups))
+            k = self.rotate(k.unflatten(0, (-1, *groups)), cos, sin).flatten(0, len(groups))
+
+        y = F.scaled_dot_product_attention(
+            q, k, v, attn_mask=mask, dropout_p=self.dropout if self.training else 0.0
+        )
+
+        return self.y_proj(rearrange(y, "... H L C -> ... L (H C)"))
+
+
+class GroupedDiTBlock(DiTBlock):
+    r"""Creates a modulated DiT block whose self-attention shares the positions of its groups across the batch.
+
+    Arguments:
+        channels     : Number of channels C.
+        mod_features : Dimension D of the modulation vector.
+        kwargs       : Keyword arguments of the DiTBlock (ffn_factor, checkpointing, rope, ...).
+    """
+
+    def __init__(self, channels: int, mod_features: int = 0, **kwargs: Any) -> None:
+        super().__init__(channels, mod_features, **kwargs)
+
+        # Same layers and parameter names as the self-attention of azula, only its forward differs
+        block_kwargs = ("ffn_factor", "ffn_activation", "dropout", "checkpointing")
+        self.msa = GroupedSelfAttention(
+            channels, **{key: v for key, v in kwargs.items() if key not in block_kwargs}
+        )
+        if self.ada_zero is None:
+            self.msa.y_proj.weight.data.mul_(1e-2)
 
 
 def _attend(
@@ -37,7 +129,7 @@ def _attend(
     r"""Apply a block whose attention only links the tokens of a level, of a column or of a window.
 
     Arguments:
-        block     : Modulated DiT block.
+        block     : Modulated DiT block, whose groups share their positions across the batch (GroupedDiTBlock).
         h         : Tokens of every level on the same grid, level after level (B, Lv * Y' * X', C).
         mod       : Modulation vector (B, D).
         positions : Positions (level, latitude, longitude) of the tokens (Lv * Y' * X', 3).
@@ -74,7 +166,7 @@ def _attend(
         tokens = block(
             tokens.flatten(0, 1),
             mod.repeat_interleave(groups, dim=0),
-            pos=pos.repeat(batch, 1, 1),
+            pos=pos,
             mask=mask,
         )
 
@@ -95,8 +187,11 @@ def _attend(
     h = rearrange(h, "B L (m W) (n V) C -> B (L m n) (W V) C", W=wy, V=wx)
     pos = rearrange(pos, "L (m W) (n V) P -> (L m n) (W V) P", W=wy, V=wx)
 
-    distance = (pos[:, None, :, 1:] - pos[:, :, None, 1:]).abs()
-    mask = (distance < torch.tensor([wy, wx], device=distance.device)).all(dim=-1)[:, None]
+    # Only the shifted windows hold tokens from both edges, the others keep the fastest kernel without a mask
+    mask = None
+    if shift:
+        distance = (pos[:, None, :, 1:] - pos[:, :, None, 1:]).abs()
+        mask = (distance < torch.tensor([wy, wx], device=distance.device)).all(dim=-1)[:, None]
 
     h = apply(h, pos, mask)
     h = rearrange(h, "B (L m n) (W V) C -> B L (m W) (n V) C", L=levels, m=y // wy, W=wy, V=wx)
@@ -383,7 +478,7 @@ class Processor(nn.Module):
         # 'joint': all the tokens in a single sequence, with full self-attention in every block
         # 'triple': ERA5, surface and ocean in three transformers, the surface and the ocean reading ERA5 and each other
         # In both, the noise and the date modulate every normalization layer
-        block = DiTBlock if variant == "joint" else DiTCrossBlock
+        block = GroupedDiTBlock if variant == "joint" else DiTCrossBlock
         config = {
             "mod_features": mod_features + date_features,
             "pos_channels": 3,
