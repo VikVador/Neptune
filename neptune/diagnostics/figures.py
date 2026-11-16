@@ -451,6 +451,7 @@ def _plot_score_card(
     variable: str,
     first: bool,
     last: bool,
+    reference: np.ndarray | None = None,
 ) -> plt.Text | None:
     r"""Plot a metric against the lead time and the depth, or along a single row at the surface.
 
@@ -461,8 +462,9 @@ def _plot_score_card(
         metric   : Name of the metric, a key of TRANSLATIONS_METRICS.
         cmap     : Colormap of the metric.
         variable : Name of the variable.
-        first    : Whether the axes belong to the first column.
-        last     : Whether the axes belong to the last column.
+        first     : Whether the axes belong to the first column.
+        last      : Whether the axes belong to the last column.
+        reference : Field whose colour scale is used instead of the one of `values`, to compare two cards.
 
     Returns:
         text : Name of the variable on the first column, to keep when saving the figure, else None.
@@ -470,7 +472,7 @@ def _plot_score_card(
 
     days = np.arange(1, len(values) + 1)
     ax.set_facecolor("lightgray")
-    colors = dict(**_colors(values, metric, cmap), shading="nearest", rasterized=True)
+    colors = dict(**_colors(values if reference is None else reference, metric, cmap), shading="nearest", rasterized=True)
 
     if values.ndim == 1:
         image = ax.pcolormesh(np.arange(len(values) + 1) + 0.5, [0, 1], values[None], **{**colors, "shading": "flat"})
@@ -531,14 +533,17 @@ def plot_score_local(
 
     for group, (surface, ocean) in _GROUPS.items():
         heights = [0.35] * len(surface) + [1.05] * len(ocean)
-        fig = plt.figure(figsize=(13.5, sum(heights) + 0.25 * len(ocean) + 1.2), layout="constrained")
+        cards = [("forecast", metric) for metric in TRANSLATIONS_METRICS]
+        cards += [("reconstruction", "skill")] if ("reconstruction", "skill") in metrics else []
+        fig = plt.figure(figsize=(4.5 * len(cards), sum(heights) + 0.25 * len(ocean) + 1.2), layout="constrained")
         fig.get_layout_engine().set(h_pad=0.02, w_pad=0.02, hspace=0, wspace=0)
 
         names = []
         # The last column is wider by the width of the depths, such that every panel has the same width
-        columns = fig.subfigures(1, 3, wspace=0.03, width_ratios=[1, 1, 1.16])
-        for c, (column, metric) in enumerate(zip(columns, TRANSLATIONS_METRICS, strict=True)):
-            scores, skills = ([t.numpy() for t in metrics[("forecast", name)]] for name in (metric, "skill"))
+        columns = fig.subfigures(1, len(cards), wspace=0.03, width_ratios=[1] * (len(cards) - 1) + [1.16])
+        for c, (column, (model, metric)) in enumerate(zip(columns, cards, strict=True)):
+            scores, skills = ([t.numpy() for t in metrics[(model, name)]] for name in (metric, "skill"))
+            references = [t.numpy() for t in metrics[("forecast", "skill")]]
             axes = column.subplots(len(heights), 1, sharex=True, gridspec_kw={"height_ratios": heights})
 
             for ax, var in zip(axes, surface + ocean, strict=True):
@@ -549,7 +554,9 @@ def plot_score_local(
                 if metric == "ratio":
                     values = np.where(skill > 0, values, np.nan)
 
-                names.append(_plot_score_card(column, ax, values, metric, CMAPS_METRICS[group][metric], var, first=c == 0, last=c == 2))
+                # The reconstruction shares the colours of the skill of the forecast, so that both read on one scale
+                reference = references[g][:, variables.index(var)] if model == "reconstruction" else None
+                names.append(_plot_score_card(column, ax, values, metric, CMAPS_METRICS[group][metric], var, first=c == 0, last=c == len(cards) - 1, reference=reference))
 
             # Lead times on the last row only
             for ax in axes[:-1]:
@@ -558,7 +565,8 @@ def plot_score_local(
 
             # Column title of the metric, with an arrow for the metrics to minimize and a short empty line before the first variable
             suffix = f" {_unit('-')}" if metric == "ratio" else ""
-            column.suptitle(f"{_metric(metric)}{suffix}\n", fontsize=_FS["fs_suptitle"], fontweight="bold", linespacing=0.6)
+            prefix = f"{TRANSLATIONS_MODELS[model]} " if model != "forecast" else ""
+            column.suptitle(f"{prefix}{_metric(metric)}{suffix}\n", fontsize=_FS["fs_suptitle"], fontweight="bold", linespacing=0.6)
 
         # The names of the variables, outside of the layout, are saved with the default artists of the figure
         extra = fig.get_default_bbox_extra_artists() + [name for name in names if name is not None]
@@ -600,7 +608,7 @@ def plot_score_global(
 
     tops = [0, *LAYERS]
     layers = [f"{top}–{bottom} {_unit('m')}" for top, bottom in zip(tops, LAYERS, strict=False)] + [f"> {tops[-1]} {_unit('m')}"]
-    baselines = ["forecast", *CMAPS_LINE_MODELS]
+    baselines = ["forecast", *(b for b in CMAPS_LINE_MODELS if (b, "skill") in metrics)]
 
     # Layout in inches, 4 panels per row, a surface panel being as high as one layer of an ocean panel
     width, height = _PANEL_SIZE

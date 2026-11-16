@@ -11,8 +11,11 @@ from neptune.data import (
     Y,
     Z,
 )
+from neptune.diagnostics.latent import rollout
 from neptune.diagnostics.metrics import _scores, _slice, forecast_ensemble
 from neptune.model import FGN
+from neptune.model.processor import Processor
+from tests import test_processor as tiny
 from tests.test_fgn import CONFIG
 
 C_S = len(DATASET_VARIABLES_SURFACE)
@@ -66,3 +69,42 @@ def test_forecast_ensemble_typical() -> None:
     assert x_s.shape == (1, C_S, Y, X)
     assert x_o.shape == (1, C_O, Z, Y, X)
     assert not torch.equal(days[2][2][0], days[2][2][1])
+
+
+def test_rollout_typical() -> None:
+    r"""Determines if the latent rollout yields every day of every chunk, each step reading the previous forecast."""
+
+    torch.manual_seed(0)
+    processor = Processor(variant="joint", **tiny.CONFIG).eval()
+    for layer in (processor.out_surface, processor.out_ocean):
+        torch.nn.init.normal_(layer.weight, std=0.1)
+
+    # The processor records its inputs, the decoders being identities
+    inputs = []
+    forward = processor.forward
+    processor.forward = lambda z_s, z_o, *args, **kwargs: inputs.append(z_o.clone()) or forward(
+        z_s, z_o, *args, **kwargs
+    )
+
+    days, members, chunk = 3, 3, 2
+    yielded = list(
+        rollout(
+            processor,
+            torch.nn.Identity(),
+            torch.nn.Identity(),
+            torch.randn(tiny.N, tiny.C_S, tiny.Y, tiny.X),
+            torch.randn(tiny.N, tiny.C_O, tiny.Z, tiny.Y, tiny.X),
+            torch.randn(days, tiny.C_F, tiny.Y, tiny.X),
+            torch.randn(days, tiny.D_D),
+            members,
+            chunk,
+        )
+    )
+
+    assert [k for k, *_ in yielded] == [0, 1, 2, 0, 1, 2]
+    assert [len(x_s) for _, x_s, _ in yielded] == [2, 2, 2, 1, 1, 1]
+    assert yielded[0][2].shape == (2, tiny.C_O, tiny.Z, tiny.Y, tiny.X)
+
+    # The last input latent of a step is the forecast of the previous one
+    assert torch.allclose(inputs[1][:, -1], yielded[0][2])
+    assert torch.allclose(inputs[0][:, -1], inputs[1][:, -2])

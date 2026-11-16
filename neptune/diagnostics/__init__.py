@@ -62,9 +62,10 @@ TRANSLATIONS_METRICS = {
 }
 
 TRANSLATIONS_MODELS = {
-    "forecast"    : "Neptune",
-    "persistence" : "Persistence",
-    "climatology" : "Climatology",
+    "forecast"       : "Neptune",
+    "persistence"    : "Persistence",
+    "climatology"    : "Climatology",
+    "reconstruction" : "Reconstruction",
 }
 
 UNITS = {
@@ -84,8 +85,9 @@ UNITS = {
 }
 
 CMAPS_LINE_MODELS = {
-    "persistence" : "#808080",
-    "climatology" : "#000000",
+    "persistence"    : "#808080",
+    "climatology"    : "#000000",
+    "reconstruction" : "#009E73",
 }
 
 # Light for a null skill or spread and for a ratio of 1, darker away from them, per group of variables
