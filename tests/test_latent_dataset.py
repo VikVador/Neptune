@@ -83,6 +83,22 @@ def test_latent_dataset_gap(path_latents: Path) -> None:
     assert dataset.indices == [0, 1, 3, 4, 5]
 
 
+def test_latent_dataset_trajectory(path_latents: Path) -> None:
+    r"""Determines if a trajectory of K next days needs N + K consecutive days and stacks them along a leading axis."""
+
+    # Only 2000-01-06 has 2000-01-05 before it and 2000-01-07 and 2000-01-08 after it
+    dataset = LatentDataset("training", input_states=2, output_states=2)
+    assert dataset.indices == [4]
+
+    _, z_inp_o, z_f, date, z_out_s, z_out_o = dataset[0]
+    assert z_inp_o.shape == (2, *SHAPES["ocean"]) and z_out_o.shape == (2, *SHAPES["ocean"])
+    assert z_f.shape == (2, *SHAPES["era5"]) and date.shape == (2, 2)
+
+    # Days 5 and 6 as outputs and forcings, standardized with a mean of 1 and a std of 2
+    assert torch.allclose(z_out_s[:, 0, 0, 0], torch.tensor([2.0, 2.5]))
+    assert torch.allclose(z_f[:, 0, 0, 0], torch.tensor([2.0, 2.5]))
+
+
 def test_latent_dataset_years(path_latents: Path) -> None:
     r"""Determines if only the days of the years kept are read, and if a year without days is refused."""
 

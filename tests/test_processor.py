@@ -12,6 +12,7 @@ from neptune.model.processor import (
     GroupedSelfAttention,
     MultiheadCrossAttention,
     Processor,
+    ProcessorRollout,
     _attend,
 )
 
@@ -339,3 +340,47 @@ def test_grouped_self_attention_typical(groups: tuple[int, ...]) -> None:
 
     with torch.no_grad():
         assert torch.allclose(grouped(x, pos), reference(x, pos_samples), atol=1e-5)
+
+
+def test_processor_rollout_typical() -> None:
+    r"""Determines if a rollout gives K days per member, the recomputed days giving the same gradients."""
+
+    torch.manual_seed(0)
+    processor = Processor(variant="joint", **{**CONFIG, "dropout": 0.1})
+    for layer in (processor.out_surface, processor.out_ocean):
+        torch.nn.init.normal_(layer.weight, std=0.1)
+
+    days, members = 3, 2
+    z_inp_s, z_inp_o, _, _ = _inputs(2)
+    z_f, date = torch.randn(2, days, C_F, Y, X), torch.randn(2, days, D_D)
+
+    gradients = []
+    for checkpointing in (False, True):
+        processor.zero_grad()
+        torch.manual_seed(1)
+        z_out_s, z_out_o = ProcessorRollout(processor, checkpointing)(
+            z_inp_s, z_inp_o, z_f, date, members=members
+        )
+        (z_out_s.square().mean() + z_out_o.square().mean()).backward()
+        gradients.append(torch.cat([p.grad.flatten() for p in processor.parameters()]))
+
+    assert z_out_s.shape == (2, members, days, C_S, Y, X)
+    assert z_out_o.shape == (2, members, days, C_O, Z, Y, X)
+    assert torch.allclose(gradients[0], gradients[1], atol=1e-6)
+
+
+def test_processor_rollout_single_day() -> None:
+    r"""Determines if a rollout of one day is a forecast of the processor with the same noise."""
+
+    torch.manual_seed(0)
+    processor = Processor(variant="joint", **CONFIG).eval()
+    z_inp_s, z_inp_o, z_f, date = _inputs(2)
+
+    torch.manual_seed(1)
+    z_out_s, z_out_o = ProcessorRollout(processor)(
+        z_inp_s, z_inp_o, z_f[:, None], date[:, None], members=3
+    )
+    torch.manual_seed(1)
+    z_ref_s, z_ref_o = processor(z_inp_s, z_inp_o, z_f, date, members=3)
+
+    assert torch.allclose(z_out_s[:, :, 0], z_ref_s) and torch.allclose(z_out_o[:, :, 0], z_ref_o)

@@ -28,7 +28,7 @@ import neptune.training
 
 from neptune.config import PATH_MODELS
 from neptune.data.latents import get_latent_dataloaders, load_increments_std
-from neptune.model.processor import Processor
+from neptune.model.processor import Processor, ProcessorRollout
 from neptune.tools import (
     generate_run_name,
     get_wandb_hyperparameters,
@@ -147,13 +147,14 @@ def forward_loss(
 
     Arguments:
         model   : Processor, possibly wrapped by DDP.
-        batch   : Previous latents, forcing, date and next latents, from LatentDataset.
+        batch   : Previous latents, forcing, date and next latents, from LatentDataset, a trajectory of K days
+                  when the processor is a ProcessorRollout.
         members : Number of ensemble members E per state.
         device  : Target device.
 
     Returns:
-        loss_surface : CRPS of the latent surface states, averaged over the channels and the grid.
-        loss_ocean   : CRPS of the latent ocean states, averaged over the channels and the grid.
+        loss_surface : CRPS of the latent surface states, averaged over the days, the channels and the grid.
+        loss_ocean   : CRPS of the latent ocean states, averaged over the days, the channels and the grid.
     """
 
     z_inp_s, z_inp_o, z_f, date, z_out_s, z_out_o = (t.to(device, non_blocking=True) for t in batch)
@@ -161,11 +162,13 @@ def forward_loss(
     with torch.autocast(device_type=device.type, dtype=torch.bfloat16):
         z_pred_s, z_pred_o = model(z_inp_s, z_inp_o, z_f, date, members=members)
 
+    # A trajectory has a day axis K after the members, its CRPS being averaged over every day
+    k = "K " if z_f.ndim == 5 else ""
     loss_surface = continuous_ranked_probability_score(
-        z_out_s, z_pred_s.float(), dims="B E C Y X", ensemble="E", reduce="B C Y X"
+        z_out_s, z_pred_s.float(), dims=f"B E {k}C Y X", ensemble="E", reduce=f"B {k}C Y X"
     )
     loss_ocean = continuous_ranked_probability_score(
-        z_out_o, z_pred_o.float(), dims="B E C Z Y X", ensemble="E", reduce="B C Z Y X"
+        z_out_o, z_pred_o.float(), dims=f"B E {k}C Z Y X", ensemble="E", reduce=f"B {k}C Z Y X"
     )
 
     return loss_surface, loss_ocean
@@ -220,6 +223,7 @@ def training(
         samples_fit,
         time_budget,
         minutes_validation,
+        rollout_days,
     ) = (
         config_state["saving"],
         config_state["checkpoint_name"],
@@ -245,6 +249,7 @@ def training(
         config_training.get("samples_fit"),
         config_training.get("time_budget"),
         config_training.get("minutes_validation"),
+        config_training.get("rollout_days", 1),
     )
 
     # Security
@@ -263,7 +268,7 @@ def training(
     positions     = "" if config.get("rope", False) and config.get("absolute_positions", True) else "_norope" if config.get("absolute_positions", True) else "_ropeonly"
     target        = "dzs" if config.get("increments_scale") else "dz" if config.get("increments", True) else "z"
     years         = "" if years_training is None else f"_y{min(years_training)}" + ("" if len(years_training) == 1 else f"-{max(years_training)}")
-    run_name      = generate_run_name(f"PRO_{model.variant}_hc{config.get('hid_channels', 1024)}_hb{config.get('hid_blocks', 16)}_ff{config.get('ffn_factor', 4)}{'_col' if config.get('ocean_columns') else ''}{attention}{positions}_{target}{years}", previous_name, get_run_id())
+    run_name      = generate_run_name(f"PRO_{model.variant}_hc{config.get('hid_channels', 1024)}_hb{config.get('hid_blocks', 16)}_ff{config.get('ffn_factor', 4)}{'_col' if config.get('ocean_columns') else ''}{attention}{positions}_{target}{years}{f'_ro{rollout_days}' if rollout_days > 1 else ''}", previous_name, get_run_id())
     run_path      = PATH_MODELS / run_name
 
     # A job restarted after a crash or a time limit always resumes exactly where its run stopped
@@ -319,6 +324,7 @@ def training(
         world_size         = world_size,
         is_distributed     = is_distributed,
         seed               = optimizer_step,
+        output_states      = rollout_days,
     )
 
     # Fixed training days, to follow how well the training days themselves are fitted
@@ -333,6 +339,10 @@ def training(
         batches        = (steps_update - optimizer_step) * steps_gradient_accumulation,
         is_distributed = is_distributed,
     )
+
+    # A trajectory is forecasted in a single forward of a wrapper, as DDP expects, each day being recomputed
+    if rollout_days > 1:
+        model = ProcessorRollout(model, checkpointing=True)
 
     # The noise and the dates are identical on every process, so the buffers are not broadcast
     if is_distributed:
@@ -371,6 +381,7 @@ def training(
     loss_training_best       = float("inf") if state is None else state["loss_training_best"]
     time_training            = 0.0 if state is None else state.get("time_training", 0.0)
     raw_model                = model.module if hasattr(model, "module") else model
+    raw_model                = raw_model.processor if isinstance(raw_model, ProcessorRollout) else raw_model
 
     # Waiting for processes to be ready
     if is_distributed:

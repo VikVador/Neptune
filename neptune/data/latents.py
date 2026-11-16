@@ -59,9 +59,11 @@ class LatentDataset(Dataset):
 
     Arguments:
         split        : Split of the latents, 'training', 'validation' or 'test'.
-        input_states : Number of previous states N given as input.
-        in_memory    : Whether to load all the latents of the split in memory, instead of reading each sample.
-        years        : Consecutive years of the split to keep, every year if None.
+        input_states  : Number of previous states N given as input.
+        in_memory     : Whether to load all the latents of the split in memory, instead of reading each sample.
+        years         : Consecutive years of the split to keep, every year if None.
+        output_states : Number of next states K, a trajectory adding a leading axis K to the forcing, the dates and
+                        the next latents when K > 1.
     """
 
     def __init__(
@@ -70,16 +72,19 @@ class LatentDataset(Dataset):
         input_states: int = 2,
         in_memory: bool = False,
         years: list[int] | None = None,
+        output_states: int = 1,
     ) -> None:
         super().__init__()
 
         # Security
         assert input_states > 0, f"ERROR - input_states must be positive, got {input_states}."
+        assert output_states > 0, f"ERROR - output_states must be positive, got {output_states}."
         if years is not None:
             consecutive_years = sorted(years) == list(range(min(years), max(years) + 1))
             assert consecutive_years, f"ERROR - years must be consecutive, got {years}."
 
         self.input_states = input_states
+        self.output_states = output_states
 
         # Without dask, the stores are read lazily one sample at a time, and in memory at once if asked
         latents = {
@@ -110,13 +115,13 @@ class LatentDataset(Dataset):
             self.mean[g] = torch.from_numpy(statistics[g][0]).view(shape)
             self.std[g] = torch.from_numpy(statistics[g][1]).view(shape)
 
-        # A sample needs N + 1 consecutive days, the excluded days breaking the sequences
+        # A sample needs N + K consecutive days, the excluded days breaking the sequences
         days = dates.astype("datetime64[D]").astype(int)
         consecutive = np.diff(days) == 1
         self.indices = [
             t
-            for t in range(input_states - 1, len(dates) - 1)
-            if consecutive[t - input_states + 1 : t + 1].all()
+            for t in range(input_states - 1, len(dates) - output_states)
+            if consecutive[t - input_states + 1 : t + output_states].all()
         ]
 
     def __len__(self) -> int:
@@ -153,19 +158,24 @@ class LatentDataset(Dataset):
         Returns:
             z_inp_s : Previous surface latents, oldest first (N, C_s, Y', X').
             z_inp_o : Previous ocean latents, oldest first (N, C_o, Z', Y', X').
-            z_f     : Forcing latents of the next day (C_f, Y', X').
-            date    : Encoded date of the next day (2,).
-            z_out_s : Next surface latents (C_s, Y', X').
-            z_out_o : Next ocean latents (C_o, Z', Y', X').
+            z_f     : Forcing latents of the next days ([K,] C_f, Y', X').
+            date    : Encoded date of the next days ([K,] 2).
+            z_out_s : Next surface latents ([K,] C_s, Y', X').
+            z_out_o : Next ocean latents ([K,] C_o, Z', Y', X').
         """
 
-        t = self.indices[i]
-        start, stop = t - self.input_states + 1, t + 2
+        t, n, k = self.indices[i], self.input_states, self.output_states
+        start, stop = t - n + 1, t + k + 1
 
         z_s, z_o = self._read("surface", start, stop), self._read("ocean", start, stop)
-        z_f = self._read("era5", t + 1, t + 2)[0]
+        z_f = self._read("era5", t + 1, stop)
+        date = torch.stack([_encode_date(self.dates[d]) for d in range(t + 1, stop)])
 
-        return z_s[:-1], z_o[:-1], z_f, _encode_date(self.dates[t + 1]), z_s[-1], z_o[-1]
+        # A single next day keeps the shapes of the one-step training
+        if k == 1:
+            return z_s[:n], z_o[:n], z_f[0], date[0], z_s[n], z_o[n]
+
+        return z_s[:n], z_o[:n], z_f, date, z_s[n:], z_o[n:]
 
 
 class DecoderDataset(Dataset):
@@ -279,6 +289,7 @@ def get_latent_dataloaders(
     world_size: int = 1,
     is_distributed: bool = False,
     seed: int = 0,
+    output_states: int = 1,
 ) -> tuple[DataLoader, DataLoader, DataLoader]:
     r"""Build the training, validation and test dataloaders of the latents.
 
@@ -293,6 +304,7 @@ def get_latent_dataloaders(
         world_size         : Total number of processes (distributed mode).
         is_distributed     : Whether to split each dataloader between the processes.
         seed               : Seed of the distributed shuffling, changed when a training resumes.
+        output_states      : Number of next states K of each sample, a trajectory when K > 1.
 
     Returns:
         dataloader_training   : Shuffled training samples.
@@ -301,9 +313,9 @@ def get_latent_dataloaders(
     """
 
     datasets = [
-        LatentDataset("training", input_states, in_memory, years_training),
-        LatentDataset("validation", input_states),
-        LatentDataset("test", input_states),
+        LatentDataset("training", input_states, in_memory, years_training, output_states),
+        LatentDataset("validation", input_states, output_states=output_states),
+        LatentDataset("test", input_states, output_states=output_states),
     ]
 
     # The same validation days at every validation, evenly spread over the split

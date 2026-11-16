@@ -6,6 +6,7 @@ __all__ = [
     "GroupedSelfAttention",
     "MultiheadCrossAttention",
     "Processor",
+    "ProcessorRollout",
 ]
 
 import torch
@@ -646,3 +647,79 @@ class Processor(nn.Module):
             z_out_o = z_inp_o[:, -1] + z_out_o
 
         return z_out_s.unflatten(0, (batch, members)), z_out_o.unflatten(0, (batch, members))
+
+
+class ProcessorRollout(nn.Module):
+    r"""Creates the rollout of a processor over K days, each member of the ensemble following its own trajectory.
+
+    Arguments:
+        processor     : Latent processor.
+        checkpointing : Whether each day is recomputed during the backward pass, instead of keeping its activations.
+    """
+
+    def __init__(self, processor: Processor, checkpointing: bool = True) -> None:
+        super().__init__()
+
+        self.processor = processor
+        self.checkpointing = checkpointing
+
+    def _step(self, z_s: Tensor, z_o: Tensor, z_f: Tensor, date: Tensor) -> tuple[Tensor, Tensor]:
+        r"""Forecast the next day of every trajectory, a single member each.
+
+        Arguments:
+            z_s  : Previous surface latents of each trajectory (B * E, N, C_s, Y', X').
+            z_o  : Previous ocean latents of each trajectory (B * E, N, C_o, Z', Y', X').
+            z_f  : ERA5 latents of the forecasted day (B * E, C_f, Y', X').
+            date : Encoded date of the forecasted day (B * E, D_d).
+
+        Returns:
+            y_s : Next surface latents (B * E, C_s, Y', X').
+            y_o : Next ocean latents (B * E, C_o, Z', Y', X').
+        """
+
+        y_s, y_o = self.processor(z_s, z_o, z_f, date)
+
+        return y_s[:, 0], y_o[:, 0]
+
+    def forward(
+        self,
+        z_inp_s: Tensor,
+        z_inp_o: Tensor,
+        z_f: Tensor,
+        date: Tensor,
+        members: int = 1,
+    ) -> tuple[Tensor, Tensor]:
+        r"""Forecast K days autoregressively, each forecast becoming the last input state of the next day.
+
+        Arguments:
+            z_inp_s : Previous latent surface states, oldest first (B, N, C_s, Y', X').
+            z_inp_o : Previous latent ocean states, oldest first (B, N, C_o, Z', Y', X').
+            z_f     : Latent ERA5 forcing of each forecasted day (B, K, C_f, Y', X').
+            date    : Encoded date of each forecasted day (B, K, D_d).
+            members : Number of ensemble members E, each with its own noise at every day.
+
+        Returns:
+            z_out_s : Forecasted latent surface states (B, E, K, C_s, Y', X').
+            z_out_o : Forecasted latent ocean states (B, E, K, C_o, Z', Y', X').
+        """
+
+        # The members join the batch, so that each of them draws its own noise and follows its own trajectory
+        z_s, z_o, z_f, date = (
+            t.repeat_interleave(members, dim=0) for t in (z_inp_s, z_inp_o, z_f, date)
+        )
+
+        # The noise and the dropout are drawn again identically when a day is recomputed
+        step = checkpoint(self._step) if self.checkpointing and self.training else self._step
+
+        outputs_s, outputs_o = [], []
+        for k in range(z_f.shape[1]):
+            y_s, y_o = step(z_s, z_o, z_f[:, k], date[:, k])
+            outputs_s.append(y_s)
+            outputs_o.append(y_o)
+            z_s = torch.cat([z_s[:, 1:], y_s[:, None]], dim=1)
+            z_o = torch.cat([z_o[:, 1:], y_o[:, None]], dim=1)
+
+        return (
+            torch.stack(outputs_s, dim=1).unflatten(0, (-1, members)),
+            torch.stack(outputs_o, dim=1).unflatten(0, (-1, members)),
+        )
