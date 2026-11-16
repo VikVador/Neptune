@@ -1,0 +1,51 @@
+WandB:
+    "entity"  : ["sail-nyu"]
+    "project" : ["neptune-training-decoders"]
+    "mode"    : ["online"]
+
+Cluster:
+    "account"       : ["sail"]
+    "partition"     : ["gpu"]
+    "time"          : ["12:00:00"]
+    "nodes"         : [1]
+    "cpus-per-node" : [16]
+    "gpus-per-node" : [2]
+    "ram-per-node"  : ["120GB"]
+    "restarts"      : [1]
+
+State:
+    "saving"           : [true]
+    "checkpoint_name"  : ["DEC_surface_lc32_hc256_hb12__84E4/best-validation"]
+    "resume_optimizer" : [false]
+
+Training:
+    "batch_size_per_step" : [32]
+    "batch_size_per_gpu"  : [8]
+    "samples_validation"  : [128]
+    "steps_update"        : [4096]
+    "steps_logging"       : [4]
+    "steps_validation"    : [256]
+    "steps_checkpoint"    : [256]
+    "stopping_window"     : [null]
+    "stopping_threshold"  : [0.01]
+    "num_workers"         : [7]
+    "prefetch_factor"     : [1]
+    "warmup_steps"        : [256]
+    "learning_rate_start" : [0.00001]
+    "learning_rate_peak"  : [0.00010]
+    "learning_rate_end"   : [0.000001]
+    "loss"                : ["levels"]
+
+Model:
+    "group"         : ["surface"]
+    "checkpointing" : [false]
+    "dropout"       : [0.02]
+    "kernel_size"   : [3]
+    "lat_channels"  : [32]
+    "hid_channels"  : [[16, 32, 128, 256]]
+    "hid_blocks"    : [[3, 3, 3, 3]]
+    "stride"        : [[
+        [2, 2],
+        [2, 2],
+        [2, 2],
+    ]]

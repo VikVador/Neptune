@@ -139,3 +139,22 @@ def loss_mse_levels(x: Tensor, x_pred: Tensor, mask: Tensor) -> Tensor:
 
     # A level without any sea point is left out, instead of counting as a perfect level
     return mse[..., sea[0] > 0].mean()
+
+
+def loss_mse_columns(x: Tensor, x_pred: Tensor, mask: Tensor) -> Tensor:
+    r"""Compute the mean squared error where every water column of a variable weighs the same, whatever its depth.
+
+    Arguments:
+        x      : True states (B, C, Z, Y, X).
+        x_pred : Predicted states (B, C, Z, Y, X).
+        mask   : Land/sea mask, 1 on sea (1, Z, Y, X).
+
+    Returns:
+        loss : Mean squared error, each variable sharing its weight equally between its water columns, then between
+               the levels of each column, so that a shallow coastal column counts as much as a deep one.
+    """
+
+    depth = mask.sum(dim=-3, keepdim=True)
+    weights = mask / depth.clamp(min=1) / (depth > 0).sum()
+
+    return ((x_pred - x).square() * weights).sum(dim=(-3, -2, -1)).mean()

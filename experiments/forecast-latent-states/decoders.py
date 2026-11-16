@@ -14,7 +14,7 @@ from shaggy.distributed import reduce_mean, setup_distributed
 from shaggy.optimizers.gradients import safe_gradient_step
 from shaggy.optimizers.soap import SOAP
 from shaggy.schedulers import warmup_cosine_decay
-from shaggy.tools import load, load_config, load_weights, save
+from shaggy.tools import load_config, load_weights, save
 from shaggy.training import has_stagnated, load_state, save_state
 from torch import Tensor
 from torch.nn.parallel import DistributedDataParallel as DDP
@@ -34,7 +34,7 @@ from neptune.config import PATH_MODELS
 from neptune.data.dataloader import _init_worker
 from neptune.data.latents import DecoderDataset
 from neptune.data.weights import get_weights_mask
-from neptune.loss import loss_mse_levels
+from neptune.loss import loss_mse_columns, loss_mse_levels
 from neptune.model.decoders import Decoder
 from neptune.tools import (
     generate_run_name,
@@ -44,9 +44,16 @@ from neptune.tools import (
 )
 from neptune.training import get_run_id, submit_resume
 
-
 # fmt: off
 #
+# ----- Losses of the decoders, every one of them being logged at each validation
+#
+LOSSES = {
+    "levels"  : loss_mse_levels,
+    "columns" : loss_mse_columns,
+}
+
+
 def _build_model(
     config_model    : dict,
     checkpoint_name : str | None,
@@ -55,7 +62,8 @@ def _build_model(
     r"""Build a decoder from scratch, or resume it from a checkpoint.
 
     Arguments:
-        config_model    : Constructor kwargs of the decoder (group, ...), used when training from scratch.
+        config_model    : Constructor kwargs of the decoder (group, ...), used when training from scratch, and its
+                          dropout when fine-tuning a checkpoint.
         checkpoint_name : Name of the checkpoint to resume from (if applicable).
         device          : Target device.
 
@@ -66,8 +74,10 @@ def _build_model(
 
     if checkpoint_name is not None:
         ckpt_path = PATH_MODELS / checkpoint_name
+        # The dropout of a fine-tuning comes from its own configuration, the other kwargs from the checkpoint
         config    = OmegaConf.to_container(load_config(ckpt_path))
-        model     = load(ckpt_path, Decoder, device=str(device)).train()
+        config    = {**config, **{key: config_model[key] for key in ("dropout",) if key in config_model}}
+        model     = load_weights(Decoder(**config).to(device), ckpt_path, device=str(device)).train()
     else:
         config = config_model
         model  = Decoder(**config).to(device)
@@ -81,8 +91,9 @@ def forward_loss(
     mask          : Tensor,
     device        : torch.device,
     memory_format : torch.memory_format,
-) -> Tensor:
-    r"""Decode the latents of a batch and compute the mean squared error with their states, level by level.
+    losses        : tuple[str, ...] = ("levels",),
+) -> dict[str, Tensor]:
+    r"""Decode the latents of a batch and compute the mean squared errors with their states.
 
     Arguments:
         model         : Decoder, possibly wrapped by DDP.
@@ -90,9 +101,11 @@ def forward_loss(
         mask          : Land/sea mask of the group, 1 on sea (1, [Z,] Y, X).
         device        : Target device.
         memory_format : Layout of the latents in memory, the channels last during the training.
+        losses        : Names of the losses to compute, 'levels' (each variable and level weighing the same) or
+                        'columns' (each water column of a variable weighing the same, ocean only).
 
     Returns:
-        loss : Mean squared error over the sea, each variable and level weighing the same.
+        losses : Mean squared error over the sea of each name.
     """
 
     z, x = batch
@@ -101,7 +114,7 @@ def forward_loss(
     with torch.amp.autocast(device_type=device.type, dtype=torch.bfloat16):
         x_pred = model(z)
 
-    return loss_mse_levels(x, x_pred.float(), mask)
+    return {name: LOSSES[name](x, x_pred.float(), mask) for name in losses}
 
 
 def get_decoder_dataloaders(
@@ -228,6 +241,11 @@ def training(
         config_training["learning_rate_end"],
         config_training["warmup_steps"],
     )
+    loss_name = config_training.get("loss", "levels")
+
+    # Security
+    assert loss_name in LOSSES, f"ERROR - loss must be one of {list(LOSSES)}, got {loss_name}."
+    assert loss_name == "levels" or group == "ocean", f"ERROR - The surface has no water columns, use the 'levels' loss, got {loss_name}."
 
     # Security
     # Each GPU reads its share of the fixed days, whole batches only: any other number would drop days without a word
@@ -356,7 +374,7 @@ def training(
     for step, batch in enumerate(dataloader_training):
 
         # Forward pass and loss
-        loss = forward_loss(model, batch, mask, device, memory_format)
+        loss = forward_loss(model, batch, mask, device, memory_format, (loss_name,))[loss_name]
         samples_seen += batch_size_per_gpu * world_size
 
         # Gradient accumulation
@@ -412,12 +430,16 @@ def training(
         # Validation, on the same days each time, and saving the best models
         stop = False
         if optimizer_step % steps_validation == 0:
+            # Every loss is measured, the one of the training choosing the best model
             model.eval()
-            loss_validation = 0.0
+            names   = tuple(LOSSES) if group == "ocean" else ("levels",)
+            metrics = dict.fromkeys(names, 0.0)
             with torch.no_grad():
                 for batch in dataloader_validation:
-                    loss_validation += forward_loss(model, batch, mask, device, memory_format).item() / len(dataloader_validation)
+                    for name, value in forward_loss(model, batch, mask, device, memory_format, names).items():
+                        metrics[name] += value.item() / len(dataloader_validation)
             model.train()
+            loss_validation = metrics[loss_name]
 
             # The training loss of one batch is noisy, the mean since the last validation is what gets compared
             loss_training           = loss_training_window / updates_training_window
@@ -425,7 +447,8 @@ def training(
             updates_training_window = 0
 
             if is_distributed:
-                loss_validation = reduce_mean(loss_validation, device)
+                metrics         = {name: reduce_mean(value, device) for name, value in metrics.items()}
+                loss_validation = metrics[loss_name]
                 loss_training   = reduce_mean(loss_training, device)
 
             losses_validation.append(loss_validation)
@@ -435,6 +458,7 @@ def training(
                 if optimizer_step >= update_logged:
                     wandb.log({
                         "Validation/Loss"           : loss_validation,
+                        **{f"Validation/MSE {name.capitalize()}": value for name, value in metrics.items()},
                         "Informations/Steps Update" : optimizer_step,
                     })
 

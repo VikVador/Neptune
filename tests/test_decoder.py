@@ -3,7 +3,7 @@ r"""Tests of the decoders and of their loss."""
 import pytest
 import torch
 
-from neptune.loss import loss_mse_levels
+from neptune.loss import loss_mse_columns, loss_mse_levels
 from neptune.model.decoders import Decoder
 
 
@@ -54,3 +54,33 @@ def test_loss_mse_levels_land_level() -> None:
     mask[:, 1] = 0.0
 
     assert torch.isclose(loss_mse_levels(x, x_pred, mask), torch.tensor(4.0))
+
+
+def test_loss_mse_columns_typical() -> None:
+    r"""Determines if a shallow water column weighs as much as a deep one."""
+
+    x = torch.zeros(1, 1, 2, 1, 2)
+    x_pred = torch.zeros(1, 1, 2, 1, 2)
+    mask = torch.ones(1, 2, 1, 2)
+    mask[:, 1, :, 0] = 0.0
+
+    # Shallow column (1 level) with an error of 4, deep column (2 levels) without error: (4 + 0) / 2
+    x_pred[:, :, 0, :, 0] = 2.0
+    assert torch.isclose(loss_mse_columns(x, x_pred, mask), torch.tensor(2.0))
+
+    # Deep column with an error of 4 on one of its two levels only: (0 + 4 / 2) / 2
+    x_pred[:, :, 0, :, 0] = 0.0
+    x_pred[:, :, 1, :, 1] = 2.0
+    assert torch.isclose(loss_mse_columns(x, x_pred, mask), torch.tensor(1.0))
+
+
+def test_loss_mse_columns_land() -> None:
+    r"""Determines if the land is left out and a uniform error gives that error."""
+
+    x = torch.zeros(2, 3, 2, 2, 2)
+    x_pred = torch.full((2, 3, 2, 2, 2), 3.0)
+    x_pred[..., 1, 1] = 100.0
+    mask = torch.ones(1, 2, 2, 2)
+    mask[..., 1, 1] = 0.0
+
+    assert torch.isclose(loss_mse_columns(x, x_pred, mask), torch.tensor(9.0))

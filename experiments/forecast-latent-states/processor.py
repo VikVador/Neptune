@@ -15,7 +15,7 @@ from shaggy.distributed import reduce_mean, setup_distributed
 from shaggy.optimizers.gradients import safe_gradient_step
 from shaggy.optimizers.soap import SOAP
 from shaggy.schedulers import warmup_cosine_decay
-from shaggy.tools import load, load_config, load_weights, save
+from shaggy.tools import load_config, load_weights, save
 from shaggy.training import has_stagnated, load_state, save_state
 from torch import Tensor
 from torch.nn.parallel import DistributedDataParallel as DDP
@@ -48,7 +48,8 @@ def _build_model(
     r"""Build a processor from scratch, or resume it from a checkpoint.
 
     Arguments:
-        config_model    : Constructor kwargs of the processor (variant, ...), used when training from scratch.
+        config_model    : Constructor kwargs of the processor (variant, ...), used when training from scratch, and its
+                          dropout when fine-tuning a checkpoint.
         checkpoint_name : Name of the checkpoint to resume from (if applicable).
         device          : Target device.
 
@@ -59,8 +60,10 @@ def _build_model(
 
     if checkpoint_name is not None:
         ckpt_path = PATH_MODELS / checkpoint_name
+        # The dropout of a fine-tuning comes from its own configuration, the other kwargs from the checkpoint
         config    = OmegaConf.to_container(load_config(ckpt_path))
-        model     = load(ckpt_path, Processor, device=str(device)).train()
+        config    = {**config, **{key: config_model[key] for key in ("dropout",) if key in config_model}}
+        model     = load_weights(Processor(**config).to(device), ckpt_path, device=str(device)).train()
     else:
         config = config_model
         model  = Processor(**config)
