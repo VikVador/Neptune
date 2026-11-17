@@ -3,7 +3,7 @@ r"""Tests of the decoders and of their loss."""
 import pytest
 import torch
 
-from neptune.loss import loss_mse_columns, loss_mse_levels
+from neptune.loss import loss_crps_columns, loss_crps_levels, loss_mse_columns, loss_mse_levels
 from neptune.model.decoders import Decoder
 
 
@@ -84,3 +84,27 @@ def test_loss_mse_columns_land() -> None:
     mask[..., 1, 1] = 0.0
 
     assert torch.isclose(loss_mse_columns(x, x_pred, mask), torch.tensor(9.0))
+
+
+def test_loss_crps_columns_typical() -> None:
+    r"""Determines if the CRPS of two identical members is the absolute error, weighted by column."""
+
+    x = torch.zeros(1, 1, 2, 1, 2)
+    x_pred = torch.zeros(1, 2, 1, 2, 1, 2)
+    mask = torch.ones(1, 2, 1, 2)
+    mask[:, 1, :, 0] = 0.0
+
+    # Shallow column with an error of 2, deep column without error: (2 + 0) / 2
+    x_pred[:, :, :, 0, :, 0] = 2.0
+    assert torch.isclose(loss_crps_columns(x, x_pred, mask), torch.tensor(1.0))
+
+
+def test_loss_crps_levels_spread() -> None:
+    r"""Determines if the spread of the members lowers the CRPS of an ensemble centred on the truth."""
+
+    x = torch.zeros(1, 1, 2, 2)
+    x_pred = torch.stack([torch.ones(1, 1, 2, 2), -torch.ones(1, 1, 2, 2)], dim=1)
+    mask = torch.ones(1, 2, 2)
+
+    # Mean absolute error 1, minus half the mean absolute difference between the members (2 / 2)
+    assert torch.isclose(loss_crps_levels(x, x_pred, mask), torch.tensor(0.0))

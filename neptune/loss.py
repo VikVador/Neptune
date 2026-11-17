@@ -2,7 +2,10 @@ r"""Training losses."""
 
 __all__ = [
     "loss_crps",
+    "loss_crps_columns",
+    "loss_crps_levels",
     "loss_crps_rollout",
+    "loss_mse_columns",
     "loss_mse_levels",
 ]
 
@@ -122,6 +125,42 @@ def loss_crps_rollout(
     return loss_surface, loss_ocean
 
 
+def _mean_levels(error: Tensor, mask: Tensor) -> Tensor:
+    r"""Average an error over the sea of each variable and level, then over the variables and levels.
+
+    Arguments:
+        error : Error at each point (B, C, [Z,] Y, X).
+        mask  : Land/sea mask, 1 on sea (1, [Z,] Y, X).
+
+    Returns:
+        loss : Mean error, each variable and level weighing the same, whatever its number of sea points.
+    """
+
+    sea = mask.sum(dim=(-2, -1))
+    mean = (error * mask).sum(dim=(-2, -1)) / sea.clamp(min=1)
+
+    # A level without any sea point is left out, instead of counting as a perfect level
+    return mean[..., sea[0] > 0].mean()
+
+
+def _mean_columns(error: Tensor, mask: Tensor) -> Tensor:
+    r"""Average an error so that every water column of a variable weighs the same, whatever its depth.
+
+    Arguments:
+        error : Error at each point (B, C, Z, Y, X).
+        mask  : Land/sea mask, 1 on sea (1, Z, Y, X).
+
+    Returns:
+        loss : Mean error, each variable sharing its weight equally between its water columns, then between the
+               levels of each column, so that a shallow coastal column counts as much as a deep one.
+    """
+
+    depth = mask.sum(dim=-3, keepdim=True)
+    weights = mask / depth.clamp(min=1) / (depth > 0).sum()
+
+    return (error * weights).sum(dim=(-3, -2, -1)).mean()
+
+
 def loss_mse_levels(x: Tensor, x_pred: Tensor, mask: Tensor) -> Tensor:
     r"""Compute the mean squared error over the sea of each variable and level, then average them.
 
@@ -134,11 +173,7 @@ def loss_mse_levels(x: Tensor, x_pred: Tensor, mask: Tensor) -> Tensor:
         loss : Mean squared error, each variable and level weighing the same, whatever its number of sea points.
     """
 
-    sea = mask.sum(dim=(-2, -1))
-    mse = ((x_pred - x).square() * mask).sum(dim=(-2, -1)) / sea.clamp(min=1)
-
-    # A level without any sea point is left out, instead of counting as a perfect level
-    return mse[..., sea[0] > 0].mean()
+    return _mean_levels((x_pred - x).square(), mask)
 
 
 def loss_mse_columns(x: Tensor, x_pred: Tensor, mask: Tensor) -> Tensor:
@@ -150,11 +185,53 @@ def loss_mse_columns(x: Tensor, x_pred: Tensor, mask: Tensor) -> Tensor:
         mask   : Land/sea mask, 1 on sea (1, Z, Y, X).
 
     Returns:
-        loss : Mean squared error, each variable sharing its weight equally between its water columns, then between
-               the levels of each column, so that a shallow coastal column counts as much as a deep one.
+        loss : Mean squared error, each water column of a variable weighing the same.
     """
 
-    depth = mask.sum(dim=-3, keepdim=True)
-    weights = mask / depth.clamp(min=1) / (depth > 0).sum()
+    return _mean_columns((x_pred - x).square(), mask)
 
-    return ((x_pred - x).square() * weights).sum(dim=(-3, -2, -1)).mean()
+
+def _crps(x: Tensor, x_pred: Tensor) -> Tensor:
+    r"""Compute the fair CRPS of an ensemble at each point.
+
+    Arguments:
+        x      : True states (B, C, [Z,] Y, X).
+        x_pred : Ensemble of predicted states (B, E, C, [Z,] Y, X).
+
+    Returns:
+        crps : CRPS at each point (B, C, [Z,] Y, X).
+    """
+
+    dims = "B E C Z Y X" if x.ndim == 5 else "B E C Y X"
+
+    return continuous_ranked_probability_score(x, x_pred, dims=dims, ensemble="E", reduce="")
+
+
+def loss_crps_levels(x: Tensor, x_pred: Tensor, mask: Tensor) -> Tensor:
+    r"""Compute the fair CRPS of an ensemble over the sea of each variable and level, then average them.
+
+    Arguments:
+        x      : True states (B, C, [Z,] Y, X).
+        x_pred : Ensemble of predicted states (B, E, C, [Z,] Y, X).
+        mask   : Land/sea mask, 1 on sea (1, [Z,] Y, X).
+
+    Returns:
+        loss : CRPS, each variable and level weighing the same, whatever its number of sea points.
+    """
+
+    return _mean_levels(_crps(x, x_pred), mask)
+
+
+def loss_crps_columns(x: Tensor, x_pred: Tensor, mask: Tensor) -> Tensor:
+    r"""Compute the fair CRPS of an ensemble where every water column of a variable weighs the same.
+
+    Arguments:
+        x      : True states (B, C, Z, Y, X).
+        x_pred : Ensemble of predicted states (B, E, C, Z, Y, X).
+        mask   : Land/sea mask, 1 on sea (1, Z, Y, X).
+
+    Returns:
+        loss : CRPS, each water column of a variable weighing the same, whatever its depth.
+    """
+
+    return _mean_columns(_crps(x, x_pred), mask)

@@ -3,6 +3,7 @@ r"""Dataset and dataloaders of the latent states, encoded by the trained encoder
 __all__ = [
     "DecoderDataset",
     "LatentDataset",
+    "RolloutDataset",
     "compute_increments_std",
     "get_latent_dataloaders",
     "load_increments_std",
@@ -235,6 +236,63 @@ class DecoderDataset(Dataset):
         x_s, x_o, *_ = self.states[i]
 
         return (z - self.mean) / self.std, (x_s if self.group == "surface" else x_o)[0]
+
+
+class RolloutDataset(Dataset):
+    r"""Creates a dataset pairing the latents of a trajectory, to forecast with the processor, with its true states.
+
+    Arguments:
+        split         : Split of the latents, 'training', 'validation' or 'test'.
+        input_states  : Number of previous states N given to the processor.
+        output_states : Number of forecasted days K.
+    """
+
+    def __init__(self, split: str, input_states: int = 2, output_states: int = 2) -> None:
+        super().__init__()
+
+        self.latents = LatentDataset(split, input_states, output_states=output_states)
+        self.states = NeptuneDataset(*SPLITS[split], input_states=1, output_states=output_states)
+
+        # The trajectories start on the same last input day in both, the days missing in one of them being left out
+        windows = {self.states.dates[w]: i for i, w in enumerate(self.states.windows)}
+        days = [str(d)[:10] for d in self.latents.dates.astype("datetime64[D]")]
+        self.pairs = [
+            (i, windows[days[t]]) for i, t in enumerate(self.latents.indices) if days[t] in windows
+        ]
+
+    def __len__(self) -> int:
+        r"""Return the number of trajectories.
+
+        Returns:
+            length : Number of trajectories with their latents and their states.
+        """
+
+        return len(self.pairs)
+
+    def __getitem__(self, i: int) -> tuple[Tensor, ...]:
+        r"""Return the latents of the i-th trajectory and its true states.
+
+        Arguments:
+            i : Index of the trajectory.
+
+        Returns:
+            z_inp_s : Previous surface latents, oldest first (N, C_s, Y', X').
+            z_inp_o : Previous ocean latents, oldest first (N, C_o, Z', Y', X').
+            z_f     : Forcing latents of the forecasted days (K, C_f, Y', X').
+            date    : Encoded date of the forecasted days (K, 2).
+            x_s     : True surface states of the forecasted days, standardized (K, C_s, Y, X).
+            x_o     : True ocean states of the forecasted days, standardized (K, C_o, Z, Y, X).
+        """
+
+        latent, state = self.pairs[i]
+        z_inp_s, z_inp_o, z_f, date, *_ = self.latents[latent]
+        _, _, x_s, x_o, *_ = self.states[state]
+
+        # A single forecasted day gets back its day axis
+        if self.latents.output_states == 1:
+            z_f, date = z_f[None], date[None]
+
+        return z_inp_s, z_inp_o, z_f, date, x_s, x_o
 
 
 def compute_increments_std(group: str, days_step: int = 10) -> np.ndarray:
