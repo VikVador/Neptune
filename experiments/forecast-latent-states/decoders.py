@@ -134,7 +134,7 @@ def get_decoder_dataloaders(
     Arguments:
         group              : Group of variables, 'surface' or 'ocean'.
         batch_size         : Number of days per batch (per GPU in distributed mode).
-        num_workers        : Number of worker processes for data loading.
+        num_workers        : Number of worker processes of the training loader, at most 2 for the validation one.
         prefetch_factor    : Number of batches prefetched per worker.
         batches            : Number of training batches still to draw, the training loader being infinite.
         samples_validation : Number of fixed validation days over all the GPUs.
@@ -153,20 +153,26 @@ def get_decoder_dataloaders(
     # The same validation days at every validation, evenly spread over the split
     datasets[1] = Subset(datasets[1], get_fixed_indices(len(datasets[1]), samples_validation))
 
+    # The validation needs fewer workers, each worker holding its own copy of the large arrays in memory
     dataloaders = []
-    for dataset, shuffle in zip(datasets, (True, False), strict=True):
+    for dataset, shuffle, workers in zip(datasets, (True, False), (num_workers, min(num_workers, 2)), strict=True):
         sampler = DistributedSampler(dataset, world_size, rank, shuffle=shuffle, seed=seed) if is_distributed else None
         dataloaders.append(DataLoader(
             dataset,
-            batch_size      = batch_size,
-            shuffle         = shuffle and sampler is None,
-            sampler         = sampler,
-            num_workers     = num_workers,
-            prefetch_factor = prefetch_factor if num_workers > 0 else None,
-            pin_memory      = True,
-            drop_last       = shuffle,
-            worker_init_fn  = _init_worker,
+            batch_size         = batch_size,
+            shuffle            = shuffle and sampler is None,
+            sampler            = sampler,
+            num_workers        = workers,
+            prefetch_factor    = prefetch_factor if workers > 0 else None,
+            pin_memory         = True,
+            drop_last          = shuffle,
+            worker_init_fn     = _init_worker,
+            persistent_workers = workers > 0,
         ))
+
+    # The workers are forked once, now, and kept: forked later in a busy process, they aborted (LLVM pthread_join)
+    if num_workers > 0:
+        iter(dataloaders[1])
 
     dataloaders[0] = infinite_dataloader(dataloaders[0], batches=batches, is_distributed=is_distributed)
 
