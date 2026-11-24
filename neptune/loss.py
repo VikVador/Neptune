@@ -7,6 +7,7 @@ __all__ = [
     "loss_crps_rollout",
     "loss_mse_columns",
     "loss_mse_levels",
+    "loss_mse_uniform",
 ]
 
 from albus.metrics import continuous_ranked_probability_score
@@ -159,6 +160,24 @@ def _mean_columns(error: Tensor, mask: Tensor) -> Tensor:
     weights = mask / depth.clamp(min=1) / (depth > 0).sum()
 
     return (error * weights).sum(dim=(-3, -2, -1)).mean()
+
+
+def loss_mse_uniform(x: Tensor, x_pred: Tensor, mask: Tensor) -> Tensor:
+    r"""Compute the mean squared error where every sea point of a variable weighs the same, then average the variables.
+
+    Arguments:
+        x      : True states (B, C, [Z,] Y, X).
+        x_pred : Predicted states (B, C, [Z,] Y, X).
+        mask   : Land/sea mask, 1 on sea (1, [Z,] Y, X).
+
+    Returns:
+        loss : Mean squared error over the sea, without weighting between levels or water columns.
+    """
+
+    spatial = tuple(range(2, x.ndim))
+    mse = ((x_pred - x).square() * mask).sum(dim=spatial) / mask.sum()
+
+    return mse.mean()
 
 
 def loss_mse_levels(x: Tensor, x_pred: Tensor, mask: Tensor) -> Tensor:

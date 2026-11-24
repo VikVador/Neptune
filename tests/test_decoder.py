@@ -3,7 +3,13 @@ r"""Tests of the decoders and of their loss."""
 import pytest
 import torch
 
-from neptune.loss import loss_crps_columns, loss_crps_levels, loss_mse_columns, loss_mse_levels
+from neptune.loss import (
+    loss_crps_columns,
+    loss_crps_levels,
+    loss_mse_columns,
+    loss_mse_levels,
+    loss_mse_uniform,
+)
 from neptune.model.decoders import Decoder
 
 
@@ -108,3 +114,16 @@ def test_loss_crps_levels_spread() -> None:
 
     # Mean absolute error 1, minus half the mean absolute difference between the members (2 / 2)
     assert torch.isclose(loss_crps_levels(x, x_pred, mask), torch.tensor(0.0))
+
+
+def test_loss_mse_uniform_typical() -> None:
+    r"""Determines if every sea point weighs the same, whatever the number of sea points of its level."""
+
+    x = torch.zeros(1, 1, 2, 2, 2)
+    x_pred = torch.ones(1, 1, 2, 2, 2)
+    x_pred[:, :, 1] = 3.0
+    mask = torch.ones(1, 2, 2, 2)
+    mask[:, 1, 1:] = 0.0
+
+    # 4 sea points with an error of 1 and 2 with an error of 9: (4 + 18) / 6
+    assert torch.isclose(loss_mse_uniform(x, x_pred, mask), torch.tensor(22.0 / 6.0))
