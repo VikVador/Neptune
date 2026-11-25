@@ -34,6 +34,13 @@ Cluster:
     "cpus"      : [4]
     "ram"       : ["20GB"]
 
+  "product":
+    "account"   : ["bsmfc"]
+    "partition" : ["shared"]
+    "time"      : ["01:00:00"]
+    "cpus"      : [2]
+    "ram"       : ["8GB"]
+
   "aggregation":
     "account"   : ["bsmfc"]
     "partition" : ["shared"]

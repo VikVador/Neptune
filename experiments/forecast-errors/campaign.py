@@ -6,7 +6,7 @@ import errors
 import json
 import observations
 
-from comparisons import compute_run
+from comparisons import compute_run, compute_run_product
 from dawgz import ensure, job, schedule
 from errors import PATH_PREPARATION, PATH_RUNS
 
@@ -20,6 +20,8 @@ if __name__ == "__main__":
     parser.add_argument("--config", "-c", type=str, required=True, help="Path to the .yml configuration file.")
     parser.add_argument("--backend", "-b", type=str, default="slurm", choices=["slurm", "async"], help="Computation backend.")
     parser.add_argument("--runs", "-r", type=str, nargs="*", default=None, help="Runs 'YYYY-MM-DD' to compare, all by default.")
+    parser.add_argument("--every", type=int, default=1, help="Compare one run in every N, to get first results quickly.")
+    parser.add_argument("--product", type=str, default=None, help="Only compare every system to this observation product.")
     args     = parser.parse_args()
     config   = load_configuration(args.config)[0]
     campaign = config["Campaign"]
@@ -31,14 +33,15 @@ if __name__ == "__main__":
     missing = sorted(set(args.runs or []) - set(inventory))
     assert not missing, f"ERROR - Runs {missing} are not in the inventory of Climato."
 
-    runs   = args.runs or list(inventory)
+    runs   = (args.runs or list(inventory))[:: args.every]
+    done   = PATH_RUNS.parent / args.product if args.product else PATH_RUNS
     chunks = [runs[i : i + campaign["runs_per_job"]] for i in range(0, len(runs), campaign["runs_per_job"])]
 
     # The jobs run the code as it is at submission
     freeze_modules([errors, comparisons, observations])
 
-    @ensure(lambda i: all((PATH_RUNS / f"{run}.nc").exists() for run in chunks[i]))
-    @job(array=len(chunks), array_throttle=campaign["simultaneous_jobs"], **config["Cluster"]["runs"])
+    @ensure(lambda i: all((done / f"{run}.nc").exists() for run in chunks[i]))
+    @job(array=len(chunks), array_throttle=campaign["simultaneous_jobs"], **config["Cluster"]["product" if args.product else "runs"])
     def compare(i: int) -> None:
         r"""Transfer and compare the runs of the i-th chunk, one after the other, skipping those already done.
 
@@ -47,7 +50,10 @@ if __name__ == "__main__":
         """
 
         for run in chunks[i]:
-            if not (PATH_RUNS / f"{run}.nc").exists():
-                compute_run(run, [tuple(f) for f in inventory[run]["files"]])
+            files = [tuple(f) for f in inventory[run]["files"]]
+            if args.product and not (done / f"{run}.nc").exists():
+                compute_run_product(run, files, args.product)
+            elif not (done / f"{run}.nc").exists():
+                compute_run(run, files)
 
-    schedule(compare, name="FERR-RUNS", backend=args.backend, export="ALL", prune=True)
+    schedule(compare, name=f"FERR-{args.product or 'RUNS'}", backend=args.backend, export="ALL", prune=True)

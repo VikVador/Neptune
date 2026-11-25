@@ -11,6 +11,7 @@ import xarray as xr
 from concurrent.futures import ThreadPoolExecutor
 from errors import (
     CORRECTIONS,
+    GRIDS,
     HYPOXIA_BINS,
     LEVELS,
     PATH_DAYS,
@@ -28,6 +29,7 @@ from errors import (
     read_climatology,
     read_reanalysis,
     read_state,
+    reanalysis_paths,
 )
 from pathlib import Path
 
@@ -165,18 +167,21 @@ def run_dates(run: str) -> list[str]:
     ]
 
 
-def transfer(run: str, files: list[tuple[str, int]]) -> subprocess.Popen:
+def transfer(
+    run: str, files: list[tuple[str, int]], folder: Path | None = None
+) -> subprocess.Popen:
     r"""Start the transfer of the files of a run from Climato, with a single connection.
 
     Arguments:
-        run   : Date J of the run 'YYYY-MM-DD'.
-        files : Remote path and size of each file of the run.
+        run    : Date J of the run 'YYYY-MM-DD'.
+        files  : Remote path and size of each file of the run.
+        folder : Local folder of the transfer, by default the folder of the run.
 
     Returns:
         process : The running rsync.
     """
 
-    folder = PATH_TRANSIT / run
+    folder = folder or PATH_TRANSIT / run
     folder.mkdir(parents=True, exist_ok=True)
     remote = str(Path(files[0][0]).parent)
     listing = folder / ".files"
@@ -368,3 +373,51 @@ def compute_day(date: str) -> None:
         for k, v in to_datasets([compare_all(o, None, c, date)], "day", [date]).items()
     }
     write(PATH_DAYS / f"{date}.nc", groups)
+
+
+def compute_run_product(run: str, files: list[tuple[str, int]], product: str) -> None:
+    r"""Transfer the files of a run holding the variable of one product, and compare every system to that product.
+
+    Arguments:
+        run     : Date J of the run 'YYYY-MM-DD'.
+        files   : Remote path and size of each file of the run.
+        product : Name of the observation product, e.g. 'insitu_DOX_strict'.
+    """
+
+    variable = load_product(product)["variable"].item()
+    kind = next(k for k, names in GRIDS.items() if variable in names)
+    files = [f for f in files if f"_{kind}_" in f[0]]
+    folder = PATH_TRANSIT / f"{run}_{product}"
+    process = transfer(run, files, folder)
+    paths = {Path(p).name.split("_")[-1][:8]: (folder / Path(p).name, s) for p, s in files}
+
+    # The forecast and its persistence are read from the transfer, the reanalysis and the climatology locally
+    dates, systems = run_dates(run), {}
+    initial = read_state({kind: reanalysis_paths()[dates[0]][kind]})[0]
+    first = None
+    for date in dates:
+        entry = paths.get(date.replace("-", ""))
+        ok = entry is not None and wait_for([entry[0]], [entry[1]], process)
+        f = read_state({kind: entry[0]})[0] if ok else None
+        first = first or f
+        o, c = read_state({kind: reanalysis_paths()[date][kind]})[0], read_climatology(date)
+        for name, x in {
+            "forecast": f,
+            "persistence_forecast": first if ok else None,
+            "persistence": initial,
+            "reanalysis": o,
+            "climatology": c,
+        }.items():
+            sums = compare_observations(x, c, date, product) if x is not None else None
+            systems.setdefault(name, []).append(sums)
+        if ok:
+            entry[0].unlink()
+
+    process.communicate()
+    shape = next(s for s in systems["reanalysis"] if s is not None).shape
+    groups = {
+        f"{name}/vs_{product}": to_datasets([{f"vs_{product}": s if s is not None else np.zeros(shape)} for s in days], "lead", list(range(11)))[f"vs_{product}"]
+        for name, days in systems.items()
+    }  # fmt: skip
+    write(PATH_RUNS.parent / product / f"{run}.nc", groups)
+    shutil.rmtree(folder, ignore_errors=True)

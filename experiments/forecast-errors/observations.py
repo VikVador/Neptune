@@ -293,6 +293,14 @@ def read_insitu() -> pd.DataFrame:
                     )
                     good &= np.isfinite(value) & np.isfinite(depth)
                     t, k = np.nonzero(good)
+                    ts = {
+                        n: np.ma.filled(ds[n][:].astype(np.float64), np.nan).reshape(depth.shape)[
+                            t, k
+                        ]
+                        if n in ds.variables
+                        else np.full(t.size, np.nan)
+                        for n in ("TEMP", "PSAL")
+                    }
                     rows.append(pd.DataFrame({
                         "platform" : path.stem.rsplit("_", 1)[0],
                         "kind"     : kind,
@@ -303,10 +311,46 @@ def read_insitu() -> pd.DataFrame:
                         "variable" : variable,
                         "value"    : value[t, k] * (1.0 if factor == "density" else factor),
                         "density"  : factor == "density",
+                        "temp"     : ts["TEMP"],
+                        "psal"     : ts["PSAL"],
                     }))  # fmt: skip
                     break
 
     return pd.concat(rows).drop_duplicates(["platform", "time", "depth", "variable"])
+
+
+def oxygen_rejected(df: pd.DataFrame) -> np.ndarray:
+    r"""Oxygen measurements of broken sensors, kept by their quality flags: spikes, oxygen in the anoxic layer, low saturation.
+
+    Arguments:
+        df : In situ records, as returned by read_insitu.
+
+    Returns:
+        rejected : Whether each record is rejected (N,).
+    """
+
+    oxygen, floats = (df["variable"] == "DOX").to_numpy(), (df["kind"] == "profiler").to_numpy()
+
+    # Spikes of the floats: more than 30 away from the running median of 5 points of their profile
+    ordered = df.sort_values(["variable", "platform", "time", "depth"])
+    median = ordered.groupby(["variable", "platform", "time"])["value"].transform(
+        lambda v: v.rolling(5, center=True, min_periods=3).median()
+    )
+    spike = ((ordered["value"] - median).abs() > 30).reindex(df.index).to_numpy()
+
+    # Oxygen in the anoxic layer, and moorings below 60 % of the saturation of Garcia and Gordon (1992)
+    t, s = np.log((298.15 - df["temp"]) / (273.15 + df["temp"])).to_numpy(), df["psal"].to_numpy()
+    a = [5.80871, 3.20291, 4.17887, 5.10006, -9.86643e-2, 3.80369]
+    b = [-7.01577e-3, -7.70028e-3, -1.13864e-2, -9.51519e-3]
+    saturation = np.exp(
+        sum(c * t**i for i, c in enumerate(a))
+        + s * sum(c * t**i for i, c in enumerate(b))
+        - 2.75915e-7 * s**2
+    )
+    anoxic = (df["depth"] > 300).to_numpy() & (df["value"] > 10).to_numpy()
+    low = df["value"].to_numpy() < 0.6 * saturation
+
+    return oxygen & ((floats & (spike | anoxic)) | (~floats & low))
 
 
 def qc_good(ds: netCDF4.Dataset, name: str, shape: tuple[int, ...]) -> np.ndarray:
@@ -346,8 +390,12 @@ def pressure_to_depth(pressure: np.ndarray, lat: np.ndarray) -> np.ndarray:
     return (1 - c1) * pressure - 2.21e-6 * pressure**2
 
 
-def prepare_insitu() -> None:
-    r"""Prepare the in situ products: super-observations per day, platform, model cell and level, with their operator."""
+def prepare_insitu(strict: bool = False) -> None:
+    r"""Prepare the in situ products: super-observations per day, platform, model cell and level, with their operator.
+
+    Arguments:
+        strict : Whether to prepare only the oxygen, without the measurements of broken sensors ('insitu_DOX_strict').
+    """
 
     structure = load_structure()
     lon, lat, depth, sea = (
@@ -359,7 +407,9 @@ def prepare_insitu() -> None:
     step = lon[1] - lon[0]
     nz, ny, nx = sea.shape
 
-    df = read_insitu()
+    df = read_insitu().reset_index(drop=True)
+    if strict:
+        df = df[~oxygen_rejected(df) & (df["variable"] == "DOX")]
     df["day"] = (df["time"].dt.normalize() - pd.Timestamp(ORIGIN)).dt.days
     df["i"] = np.rint((df["lon"] - lon[0]) / step).astype(int)
     df["j"] = np.rint((df["lat"] - lat[0]) / step).astype(int)
@@ -427,7 +477,7 @@ def prepare_insitu() -> None:
         )
         units.loc[sel, "value"] *= rho[sel] / 1000.0
 
-    for variable in INSITU:
+    for variable in ["DOX"] if strict else INSITU:
         sel = np.flatnonzero((units["variable"].to_numpy() == variable) & valid)
         table = units.iloc[sel]
         rank = np.full(len(units), -1)
@@ -452,7 +502,7 @@ def prepare_insitu() -> None:
         ], axis=1)  # fmt: skip
 
         save(
-            f"insitu_{variable}", variable, False, names,
+            f"insitu_{variable}" + ("_strict" if strict else ""), variable, False, names,
             {"day": table["day"].to_numpy(), "value": table["value"].to_numpy(), "area": np.ones(sel.size),
              "pass": np.zeros(sel.size, int), "subsets": members},
             {"unit": rank[op_unit[member]], "cell": op_cell[member], "weight": op_weight[member]},

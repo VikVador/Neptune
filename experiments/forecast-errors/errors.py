@@ -189,7 +189,7 @@ def read_state(paths: dict[str, Path]) -> tuple[dict[str, np.ndarray], np.ndarra
     r"""Read the variables of Neptune from the NEMO files of one day, with the corrections of the data audit.
 
     Arguments:
-        paths : Path of the file of each kind ('grid_T', 'grid_U', 'grid_V', 'ptrc_T').
+        paths : Path of the file of each kind ('grid_T', 'grid_U', 'grid_V', 'ptrc_T'), only the given kinds are read.
 
     Returns:
         fields      : Each variable in float64, NaN on land and outside its physical bounds, (Z, Y, X) or (Y, X).
@@ -198,7 +198,7 @@ def read_state(paths: dict[str, Path]) -> tuple[dict[str, np.ndarray], np.ndarra
 
     structure = load_structure()
     fields, corrections = {}, np.zeros((len(DATASET_VARIABLES), 2))
-    for kind, names in GRIDS.items():
+    for kind, names in ((k, n) for k, n in GRIDS.items() if k in paths):
         with netCDF4.Dataset(paths[kind]) as dataset:
             dataset.set_auto_mask(False)
             for name in names:
