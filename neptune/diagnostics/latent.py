@@ -2,18 +2,21 @@ r"""Latent forecaster, a processor rolled out in the latent space whose forecast
 
 __all__ = [
     "LatentForecaster",
+    "Restandardized",
+    "load_decoder",
     "rollout",
 ]
 
 import numpy as np
 import torch
 import torch.nn as nn
+import xarray as xr
 
 from collections.abc import Iterator
 from shaggy.tools import load, load_config
 from torch import Tensor
 
-from neptune.config import PATH_MODELS
+from neptune.config import PATH_LATENTS, PATH_MODELS
 from neptune.data.latents import LatentDataset, _encode_date
 from neptune.data.weights import get_weights_mask
 from neptune.model.decoders import Decoder
@@ -77,12 +80,75 @@ def rollout(
             )
 
 
+class Restandardized(nn.Module):
+    r"""Creates a decoder reading latents standardized otherwise than the latents it was trained with.
+
+    Arguments:
+        decoder : Decoder of a group.
+        scale   : Ratio of the standard deviations, given over the decoder's, of each latent channel (C_z, [1,] 1, 1).
+        shift   : Difference of the means, given minus the decoder's, over the decoder's std (C_z, [1,] 1, 1).
+    """
+
+    def __init__(self, decoder: Decoder, scale: Tensor, shift: Tensor) -> None:
+        super().__init__()
+
+        self.decoder = decoder
+        self.shape = decoder.shape
+        self.register_buffer("scale", scale)
+        self.register_buffer("shift", shift)
+
+    def forward(self, z: Tensor) -> Tensor:
+        r"""Decode latents after moving them to the standardization of the decoder.
+
+        Arguments:
+            z : Latent grids, standardized as the given latents (B, C_z, [Z',] Y', X').
+
+        Returns:
+            x : Standardized states (B, C, [Z,] Y, X).
+        """
+
+        return self.decoder(z * self.scale + self.shift)
+
+
+def load_decoder(run: str, group: str, device: str) -> nn.Module:
+    r"""Load the best decoder of a run, trained alone or in an autoencoder, reading the latents of PATH_LATENTS.
+
+    Arguments:
+        run    : Run of the decoder or of the autoencoder in PATH_MODELS.
+        group  : Group of variables, 'surface' or 'ocean'.
+        device : Target device.
+
+    Returns:
+        decoder : Decoder in evaluation mode, moving the latents to its own standardization when it differs.
+    """
+
+    folder = (
+        PATH_MODELS / run / "decoder"
+        if (PATH_MODELS / run / "decoder").exists()
+        else PATH_MODELS / run
+    )
+    decoder = load(folder / "best-validation", Decoder, device=device).eval()
+
+    # Once the latents are re-encoded, a decoder keeps the standardization of its training next to it
+    path = PATH_MODELS / run / "statistics-decoder.zarr"
+    if not path.exists():
+        return decoder
+
+    mean, std = xr.open_zarr(PATH_LATENTS / group / "statistics.zarr")[group].values
+    mean_decoder, std_decoder = xr.open_zarr(path)[group].values
+    shape = (-1,) + (1,) * len(decoder.shape)
+    scale = torch.as_tensor(std / std_decoder).view(shape)
+    shift = torch.as_tensor((mean - mean_decoder) / std_decoder).view(shape)
+
+    return Restandardized(decoder, scale, shift).to(device).eval()
+
+
 class LatentForecaster(nn.Module):
     r"""Creates a forecaster rolling a latent processor out in the latent space and decoding each forecasted day.
 
     Arguments:
-        name  : Runs of the processor, of the surface decoder and of the ocean decoder in PATH_MODELS, joined by '+',
-                whose best-validation weights are used.
+        name  : Runs of the processor, of the surface decoder and of the ocean decoder (or their autoencoders) in
+                PATH_MODELS, joined by '+', whose best-validation weights are used.
         split : Split of the latents, 'validation' or 'test'.
     """
 
@@ -96,11 +162,11 @@ class LatentForecaster(nn.Module):
         )
 
         device = "cuda" if torch.cuda.is_available() else "cpu"
-        paths = [PATH_MODELS / run / "best-validation" for run in runs]
-        self.processor = load(paths[0], Processor, device=device).eval()
-        self.decoder_surface = load(paths[1], Decoder, device=device).eval()
-        self.decoder_ocean = load(paths[2], Decoder, device=device).eval()
-        self.input_states = load_config(paths[0]).get("input_states", 2)
+        path = PATH_MODELS / runs[0] / "best-validation"
+        self.processor = load(path, Processor, device=device).eval()
+        self.decoder_surface = load_decoder(runs[1], "surface", device)
+        self.decoder_ocean = load_decoder(runs[2], "ocean", device)
+        self.input_states = load_config(path).get("input_states", 2)
         self.latents = LatentDataset(split, input_states=self.input_states)
 
         mask_surface, mask_ocean = get_weights_mask()
