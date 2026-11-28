@@ -18,7 +18,7 @@ class Decoder(nn.Module):
     r"""Creates the deterministic decoder of a group of variables, from its latent grid to its standardized states.
 
     Arguments:
-        group        : Group of variables, 'surface' or 'ocean'.
+        group        : Group of variables, 'surface', 'ocean' or 'era5' (the forcing, decoded only to train its encoder).
         lat_channels : Number of latent channels C_z.
         config       : Keyword arguments of the ConvDecoder (hid_channels, stride, ...).
     """
@@ -32,9 +32,7 @@ class Decoder(nn.Module):
         super().__init__()
 
         # Security
-        assert group in ("surface", "ocean"), (
-            f"ERROR - group must be 'surface' or 'ocean', got {group}."
-        )
+        assert group in GROUPS, f"ERROR - group must be 'surface', 'ocean' or 'era5', got {group}."
 
         self.group = group
         self.lat_channels = lat_channels

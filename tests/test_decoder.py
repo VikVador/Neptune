@@ -13,7 +13,9 @@ from neptune.loss import (
 from neptune.model.decoders import Decoder
 
 
-@pytest.mark.parametrize("group, shape", [("surface", (2, 4, 6)), ("ocean", (2, 4, 4, 6))])
+@pytest.mark.parametrize(
+    "group, shape", [("surface", (2, 4, 6)), ("ocean", (2, 4, 4, 6)), ("era5", (2, 4, 6))]
+)
 def test_decoder_shapes(
     group: str, shape: tuple[int, ...], monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -21,7 +23,7 @@ def test_decoder_shapes(
 
     import neptune.model.decoders as decoders
 
-    channels = 3 if group == "surface" else 5
+    channels = {"surface": 3, "ocean": 5, "era5": 6}[group]
     monkeypatch.setitem(
         decoders.GROUPS, group, (["v"] * channels, shape[1:] if group == "ocean" else shape[1:])
     )

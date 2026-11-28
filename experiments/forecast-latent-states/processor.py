@@ -16,7 +16,7 @@ from shaggy.optimizers.gradients import safe_gradient_step
 from shaggy.optimizers.soap import SOAP
 from shaggy.schedulers import warmup_cosine_decay
 from shaggy.tools import load_config, load_weights, save
-from shaggy.training import has_stagnated, load_state, save_state
+from shaggy.training import load_state, save_state
 from torch import Tensor
 from torch.nn.parallel import DistributedDataParallel as DDP
 from torch.utils.data import DataLoader, DistributedSampler, Subset
@@ -35,7 +35,7 @@ from neptune.tools import (
     load_configuration,
     schedule_training,
 )
-from neptune.training import get_run_id, submit_resume
+from neptune.training import get_run_id, has_converged, submit_resume
 
 
 # fmt: off
@@ -511,7 +511,7 @@ def training(
             loss_training_best   = min(loss_training_best, loss_training)
 
             # Every process reads the same reduced losses, so that they all stop at the same update
-            stop = stopping_window is not None and has_stagnated(losses_validation, stopping_window, stopping_threshold)
+            stop = stopping_window is not None and has_converged(losses_validation, stopping_window, stopping_threshold)
 
         # Everything needed to resume from this exact update, also written at the very end to continue a finished run
         is_last = stop or out_of_time or optimizer_step == steps_update

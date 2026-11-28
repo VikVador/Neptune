@@ -7,7 +7,7 @@ from pathlib import Path
 import neptune.training
 
 from neptune.tools import generate_run_name, load_configuration
-from neptune.training import submit_resume
+from neptune.training import has_converged, submit_resume
 
 
 def test_generate_run_name_same_id() -> None:
@@ -96,3 +96,20 @@ def test_load_configuration_encoders() -> None:
         }
         assert training["samples_validation"] % samples_per_step == 0
         assert cluster["restarts"] >= 0
+
+
+def test_has_converged_typical() -> None:
+    r"""Determines if it stops once the best validation gains less than the threshold over the last values."""
+
+    improving = [1.0, 0.9, 0.8, 0.7, 0.6]
+    flat = [1.0, 0.9, 0.8, 0.799, 0.798, 0.797]
+
+    assert not has_converged(improving, window=2, threshold=0.01)
+    assert has_converged(flat, window=3, threshold=0.01)
+
+
+def test_has_converged_short_history() -> None:
+    r"""Determines if it never stops before the history is longer than the window, nor on a rising loss beaten later."""
+
+    assert not has_converged([1.0, 0.5], window=2, threshold=0.01)
+    assert has_converged([0.5, 0.6, 0.7], window=2, threshold=0.01)
