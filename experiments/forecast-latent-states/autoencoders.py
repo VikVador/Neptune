@@ -116,8 +116,11 @@ def _build_model(config_state: dict, config_model: dict, device: torch.device) -
         config_decoder = {**OmegaConf.to_container(load_config(path_decoder)), "dropout": config_model["dropout"]}
         decoder        = load_weights(Decoder(**config_decoder), path_decoder, device="cpu")
 
-    # The latents keep the standardization the decoder was trained with
-    statistics = torch.as_tensor(xr.open_zarr(PATH_LATENTS / group / "statistics.zarr")[group].values)
+    # The latents keep the standardization the decoder was trained with, saved next to it once the latents are re-encoded
+    path_statistics = PATH_LATENTS / group / "statistics.zarr"
+    if config_state["decoder"] is not None and (PATH_MODELS / Path(config_state["decoder"]).parts[0] / "statistics-decoder.zarr").exists():
+        path_statistics = PATH_MODELS / Path(config_state["decoder"]).parts[0] / "statistics-decoder.zarr"
+    statistics = torch.as_tensor(xr.open_zarr(path_statistics)[group].values)
     shape      = (-1,) + (1,) * len(decoder.shape)
 
     model = Autoencoder(encoder, decoder, statistics[0].view(shape), statistics[1].view(shape))

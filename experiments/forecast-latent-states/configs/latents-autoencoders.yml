@@ -1,0 +1,17 @@
+Cluster:
+    "account"   : ["sail"]
+    "partition" : ["gpu"]
+    "time"      : ["12:00:00"]
+    "cpus"      : [8]
+    "gpus"      : [1]
+    "ram"       : ["60GB"]
+
+Checkpoints:
+    "surface" : ["AE_surface_lc32__801C_13D4/encoder/best-validation"]
+    "ocean"   : ["AE_ocean_lc256__E126_EEF3/encoder/best-validation"]
+    "era5"    : ["AE_era5_lc32__949D_5729/encoder/best-validation"]
+
+Encoding:
+    "batch_size"      : [4]
+    "num_workers"     : [7]
+    "prefetch_factor" : [2]
