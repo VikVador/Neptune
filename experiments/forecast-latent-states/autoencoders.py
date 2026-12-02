@@ -35,7 +35,7 @@ import neptune.training
 from neptune.config import PATH_LATENTS, PATH_MODELS
 from neptune.data.dataloader import get_dataloaders
 from neptune.data.weights import get_weights_mask
-from neptune.loss import loss_mse_columns, loss_mse_levels, loss_mse_uniform
+from neptune.loss import loss_gradient_columns, loss_mse_columns, loss_mse_levels, loss_mse_uniform
 from neptune.model.decoders import Decoder
 from neptune.model.encoders import Encoder
 from neptune.tools import (
@@ -53,7 +53,8 @@ from neptune.training import get_run_id, has_converged, submit_resume
 LOSSES = {
     "uniform" : loss_mse_uniform,
     "levels"  : loss_mse_levels,
-    "columns" : loss_mse_columns,
+    "columns"  : loss_mse_columns,
+    "gradient" : loss_gradient_columns,
 }
 
 
@@ -137,6 +138,7 @@ def forward_loss(
     memory_format : torch.memory_format,
     losses        : tuple[str, ...] = ("uniform",),
     dtype         : torch.dtype = torch.bfloat16,
+    functions     : dict | None = None,
 ) -> dict[str, Tensor]:
     r"""Encode and decode the states of a batch and compute the mean squared errors over the sea.
 
@@ -149,6 +151,7 @@ def forward_loss(
         memory_format : Layout of the states in memory, the channels last during the training.
         losses        : Names of the losses, 'uniform' (each sea point weighing the same), 'levels' or 'columns'.
         dtype         : Precision of the autocast, float16 on the GPUs without bfloat16 (T4).
+        functions     : Loss of each name, LOSSES and the losses of the training, None for LOSSES.
 
     Returns:
         losses : Mean squared error over the sea of each name.
@@ -160,7 +163,9 @@ def forward_loss(
     with torch.autocast(device_type=device.type, dtype=dtype):
         x_pred = model(x)
 
-    return {name: LOSSES[name](x, x_pred.float(), mask) for name in losses}
+    functions = LOSSES if functions is None else functions
+
+    return {name: functions[name](x, x_pred.float(), mask) for name in losses}
 
 
 def training(
@@ -199,9 +204,19 @@ def training(
     stopping_window     = config_training["stopping_window"]
     dtype               = getattr(torch, config_training.get("precision", "bfloat16"))
 
+    # The column-weighted variants of the ocean: chosen variables weighing more, or the gradients matched too
+    functions = dict(LOSSES)
+    if group == "ocean":
+        variables = neptune.data.DATASET_VARIABLES_OCEAN
+        weights   = config_training.get("variable_weights", {})
+        weights   = torch.tensor([float(weights.get(v, 1.0)) for v in variables], device=device)
+        gradient  = config_training.get("gradient_weight", 1.0)
+        functions["columns_weighted"] = lambda x, x_pred, mask: loss_mse_columns(x, x_pred, mask, weights)
+        functions["columns_gradient"] = lambda x, x_pred, mask: loss_mse_columns(x, x_pred, mask) + gradient * loss_gradient_columns(x, x_pred, mask)
+
     # Security
-    assert loss_name in LOSSES, f"ERROR - loss must be one of {list(LOSSES)}, got {loss_name}."
-    assert loss_name != "columns" or group == "ocean", f"ERROR - The surface has no water columns, got {loss_name}."
+    assert loss_name in functions, f"ERROR - loss must be one of {list(functions)}, got {loss_name}."
+    assert loss_name in ("uniform", "levels") or group == "ocean", f"ERROR - The surface has no water columns, got {loss_name}."
     samples_per_step = batch_size_per_gpu * world_size
     assert samples_validation % samples_per_step == 0, f"ERROR - samples_validation must be a multiple of {samples_per_step}, got {samples_validation}."
 
@@ -304,14 +319,14 @@ def training(
     loss_logging         = 0.0
     losses_validation    = []           if state is None else state["losses_validation"]
     loss_validation_best = float("inf") if state is None else state["loss_validation_best"]
-    names                = {"surface": ("uniform", "levels"), "ocean": tuple(LOSSES), "era5": ("uniform",)}[group]
+    names                = {"surface": ("uniform", "levels"), "ocean": tuple(dict.fromkeys((*LOSSES, loss_name))), "era5": ("uniform",)}[group]
 
     if is_distributed:
         dist.barrier(device_ids=[local_rank] if device.type == "cuda" else None)
 
     for step, batch in enumerate(dataloader_training):
 
-        loss              = forward_loss(model, batch, group, mask, device, memory_format, (loss_name,), dtype)[loss_name] / steps_gradient_accumulation
+        loss              = forward_loss(model, batch, group, mask, device, memory_format, (loss_name,), dtype, functions)[loss_name] / steps_gradient_accumulation
         loss_accumulator += loss.item()
 
         # Only the last accumulation step synchronizes the gradients
@@ -356,7 +371,7 @@ def training(
             metrics = dict.fromkeys(names, 0.0)
             with torch.no_grad():
                 for batch in dataloader_validation:
-                    for name, value in forward_loss(model, batch, group, mask, device, memory_format, names, dtype).items():
+                    for name, value in forward_loss(model, batch, group, mask, device, memory_format, names, dtype, functions).items():
                         metrics[name] += value.item() / len(dataloader_validation)
             model.train()
 

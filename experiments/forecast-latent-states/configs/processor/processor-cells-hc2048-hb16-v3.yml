@@ -50,7 +50,7 @@ Model:
     "date_features"      : [2]
     "date_projection"    : [4]
     "rope"               : [true]
-    "checkpointing"      : [true]
+    "checkpointing"      : [false]
     "attention"          : ["global"]
     "window_size"        : [8]
     "absolute_positions" : [false]

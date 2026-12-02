@@ -6,6 +6,7 @@ import torch
 from neptune.loss import (
     loss_crps_columns,
     loss_crps_levels,
+    loss_gradient_columns,
     loss_mse_columns,
     loss_mse_levels,
     loss_mse_uniform,
@@ -129,3 +130,42 @@ def test_loss_mse_uniform_typical() -> None:
 
     # 4 sea points with an error of 1 and 2 with an error of 9: (4 + 18) / 6
     assert torch.isclose(loss_mse_uniform(x, x_pred, mask), torch.tensor(22.0 / 6.0))
+
+
+def test_loss_mse_columns_variable_weights() -> None:
+    r"""Determines if weighting a variable twice gives the weighted mean of the errors of the variables."""
+
+    x = torch.zeros(1, 2, 2, 1, 2)
+    x_pred = torch.zeros(1, 2, 2, 1, 2)
+    x_pred[:, 0] = 1.0
+    x_pred[:, 1] = 2.0
+    mask = torch.ones(1, 2, 1, 2)
+
+    # Errors 1 and 4, weights 2 and 1: (2 * 1 + 4) / 3
+    loss = loss_mse_columns(x, x_pred, mask, torch.tensor([2.0, 1.0]))
+    assert torch.isclose(loss, torch.tensor(2.0))
+
+
+def test_loss_gradient_columns_typical() -> None:
+    r"""Determines if a uniform error has no gradient error, and an error on one point is seen by its neighbours."""
+
+    x = torch.zeros(1, 1, 1, 2, 3)
+    mask = torch.ones(1, 1, 2, 3)
+    assert torch.isclose(loss_gradient_columns(x, x + 5.0, mask), torch.tensor(0.0))
+
+    # An error of 1 on a corner point differs from its two neighbours: 2 pairs over 6 columns
+    x_pred = x.clone()
+    x_pred[..., 0, 0] = 1.0
+    assert torch.isclose(loss_gradient_columns(x, x_pred, mask), torch.tensor(2.0 / 6.0))
+
+
+def test_loss_gradient_columns_land() -> None:
+    r"""Determines if a pair with a land point is left out, whatever the value on land."""
+
+    x = torch.zeros(1, 1, 1, 1, 3)
+    x_pred = torch.zeros(1, 1, 1, 1, 3)
+    x_pred[..., 2] = 100.0
+    mask = torch.ones(1, 1, 1, 3)
+    mask[..., 2] = 0.0
+
+    assert torch.isclose(loss_gradient_columns(x, x_pred, mask), torch.tensor(0.0))

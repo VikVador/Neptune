@@ -5,6 +5,7 @@ __all__ = [
     "loss_crps_columns",
     "loss_crps_levels",
     "loss_crps_rollout",
+    "loss_gradient_columns",
     "loss_mse_columns",
     "loss_mse_levels",
     "loss_mse_uniform",
@@ -144,12 +145,13 @@ def _mean_levels(error: Tensor, mask: Tensor) -> Tensor:
     return mean[..., sea[0] > 0].mean()
 
 
-def _mean_columns(error: Tensor, mask: Tensor) -> Tensor:
+def _mean_columns(error: Tensor, mask: Tensor, variable_weights: Tensor | None = None) -> Tensor:
     r"""Average an error so that every water column of a variable weighs the same, whatever its depth.
 
     Arguments:
-        error : Error at each point (B, C, Z, Y, X).
-        mask  : Land/sea mask, 1 on sea (1, Z, Y, X).
+        error            : Error at each point (B, C, Z, Y, X).
+        mask             : Land/sea mask, 1 on sea (1, Z, Y, X).
+        variable_weights : Weight of each variable (C,), None for equal weights.
 
     Returns:
         loss : Mean error, each variable sharing its weight equally between its water columns, then between the
@@ -158,8 +160,12 @@ def _mean_columns(error: Tensor, mask: Tensor) -> Tensor:
 
     depth = mask.sum(dim=-3, keepdim=True)
     weights = mask / depth.clamp(min=1) / (depth > 0).sum()
+    per_variable = (error * weights).sum(dim=(-3, -2, -1))
 
-    return (error * weights).sum(dim=(-3, -2, -1)).mean()
+    if variable_weights is None:
+        return per_variable.mean()
+
+    return (per_variable * variable_weights).sum(dim=-1).mean() / variable_weights.sum()
 
 
 def loss_mse_uniform(x: Tensor, x_pred: Tensor, mask: Tensor) -> Tensor:
@@ -195,8 +201,26 @@ def loss_mse_levels(x: Tensor, x_pred: Tensor, mask: Tensor) -> Tensor:
     return _mean_levels((x_pred - x).square(), mask)
 
 
-def loss_mse_columns(x: Tensor, x_pred: Tensor, mask: Tensor) -> Tensor:
+def loss_mse_columns(
+    x: Tensor, x_pred: Tensor, mask: Tensor, variable_weights: Tensor | None = None
+) -> Tensor:
     r"""Compute the mean squared error where every water column of a variable weighs the same, whatever its depth.
+
+    Arguments:
+        x                : True states (B, C, Z, Y, X).
+        x_pred           : Predicted states (B, C, Z, Y, X).
+        mask             : Land/sea mask, 1 on sea (1, Z, Y, X).
+        variable_weights : Weight of each variable (C,), None for equal weights.
+
+    Returns:
+        loss : Mean squared error, each water column of a variable weighing the same.
+    """
+
+    return _mean_columns((x_pred - x).square(), mask, variable_weights)
+
+
+def loss_gradient_columns(x: Tensor, x_pred: Tensor, mask: Tensor) -> Tensor:
+    r"""Compute the squared error of the horizontal gradients, every water column of a variable weighing the same.
 
     Arguments:
         x      : True states (B, C, Z, Y, X).
@@ -204,10 +228,23 @@ def loss_mse_columns(x: Tensor, x_pred: Tensor, mask: Tensor) -> Tensor:
         mask   : Land/sea mask, 1 on sea (1, Z, Y, X).
 
     Returns:
-        loss : Mean squared error, each water column of a variable weighing the same.
+        loss : Mean squared difference between the gradients along x and y of the prediction and of the truth, counted
+               only between two sea points, each pair weighing as the column of its first point.
     """
 
-    return _mean_columns((x_pred - x).square(), mask)
+    depth = mask.sum(dim=-3, keepdim=True)
+    weights = mask / depth.clamp(min=1) / (depth > 0).sum()
+    error = x_pred - x
+
+    # The difference of the gradients is the gradient of the error, kept where both neighbours are sea
+    dx = (error[..., :, 1:] - error[..., :, :-1]).square() * (
+        mask[..., :, 1:] * weights[..., :, :-1]
+    )
+    dy = (error[..., 1:, :] - error[..., :-1, :]).square() * (
+        mask[..., 1:, :] * weights[..., :-1, :]
+    )
+
+    return (dx.sum(dim=(-3, -2, -1)) + dy.sum(dim=(-3, -2, -1))).mean()
 
 
 def _crps(x: Tensor, x_pred: Tensor) -> Tensor:
