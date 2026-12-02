@@ -33,6 +33,7 @@ import neptune.model.encoders
 import neptune.training
 
 from neptune.config import PATH_LATENTS, PATH_MODELS
+from neptune.data import DATASET_VARIABLES_OCEAN
 from neptune.data.dataloader import get_dataloaders
 from neptune.data.weights import get_weights_mask
 from neptune.loss import loss_gradient_columns, loss_mse_columns, loss_mse_levels, loss_mse_uniform
@@ -207,7 +208,7 @@ def training(
     # The column-weighted variants of the ocean: chosen variables weighing more, or the gradients matched too
     functions = dict(LOSSES)
     if group == "ocean":
-        variables = neptune.data.DATASET_VARIABLES_OCEAN
+        variables = DATASET_VARIABLES_OCEAN
         weights   = config_training.get("variable_weights", {})
         weights   = torch.tensor([float(weights.get(v, 1.0)) for v in variables], device=device)
         gradient  = config_training.get("gradient_weight", 1.0)
