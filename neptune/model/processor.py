@@ -23,6 +23,7 @@ from einops.layers.torch import Rearrange
 from torch import Tensor
 from typing import Any
 
+from neptune.data.weights import get_weights_cells
 from neptune.model.fgn import _positions
 
 
@@ -369,7 +370,8 @@ class Processor(nn.Module):
     r"""Creates the latent processor, an FGN transformer forecasting the next latent states.
 
     Arguments:
-        variant              : Architecture, 'joint' (one sequence), 'cross' (two transformers) or 'triple' (three).
+        variant              : Architecture, 'joint' (one sequence), 'cross' (two transformers), 'triple' (three), or
+                               'cells' (one token per latent cell, all its channels and its static fields together).
         input_states         : Number of previous latent states N given as input.
         lat_channels_surface : Number of latent channels C_s of the surface.
         lat_channels_ocean   : Number of latent channels C_o of the ocean.
@@ -378,6 +380,7 @@ class Processor(nn.Module):
         ocean_columns        : Whether an ocean token holds a whole column (Z' levels) instead of one level.
         mod_features         : Dimension D of the modulation noise vector.
         date_features        : Dimension D_d of the encoded date appended to the noise vector, 0 without the date.
+        date_projection      : Dimension the encoded date is projected to by a linear layer, 0 to append it as it is.
         increments           : Whether to predict the increment from the last input state.
         increments_scale     : Whether the predicted increment is scaled by the std of the daily increments.
         hid_channels        : Number of hidden channels C_h of the tokens.
@@ -401,6 +404,7 @@ class Processor(nn.Module):
         ocean_columns: bool = False,
         mod_features: int = 32,
         date_features: int = 2,
+        date_projection: int = 0,
         increments: bool = True,
         increments_scale: bool = False,
         hid_channels: int = 1024,
@@ -414,10 +418,16 @@ class Processor(nn.Module):
         super().__init__()
 
         # Security
-        if variant not in ("joint", "cross", "triple"):
+        if variant not in ("joint", "cross", "triple", "cells"):
             raise ValueError(
-                f"ERROR - variant must be 'joint', 'cross' or 'triple', got {variant}."
+                f"ERROR - variant must be 'joint', 'cross', 'triple' or 'cells', got {variant}."
             )
+        assert variant != "cells" or attention == "global", (
+            f"ERROR - The 'cells' variant attends globally over its cells, got {attention}."
+        )
+        assert variant != "cells" or not absolute_positions, (
+            "ERROR - The 'cells' variant gets its positions from RoPE and its static fields, not absolute_positions."
+        )
         assert increments or not increments_scale, "ERROR - increments_scale needs increments."
         if attention not in ("global", "axial", "window"):
             raise ValueError(
@@ -445,18 +455,36 @@ class Processor(nn.Module):
         self.shape_surface = self.shape_ocean[1:]
         self.ocean_columns = ocean_columns
         levels = self.shape_ocean[0] if ocean_columns else 1
+        modulation = mod_features + (date_projection or date_features)
+
+        # The encoded date is projected to a few features before joining the noise
+        self.date_proj = nn.Linear(date_features, date_projection) if date_projection else None
+
+        # 'cells': a token holds a whole latent cell, its surface, its ocean column, its forcing and its static fields
+        if variant == "cells":
+            self.register_buffer("static", get_weights_cells(), persistent=False)
+            channels_in = input_states * (
+                lat_channels_surface + lat_channels_ocean * self.shape_ocean[0]
+            )
+            channels_in += lat_channels_era5 + len(self.static)
+            self.lat_channels = [lat_channels_surface, lat_channels_ocean * self.shape_ocean[0]]
+            self.in_cells = nn.Linear(channels_in, hid_channels)
+            self.out_cells = nn.Linear(hid_channels, sum(self.lat_channels))
+            nn.init.zeros_(self.out_cells.weight)
+            nn.init.zeros_(self.out_cells.bias)
 
         # Each type of token has its own projection, its bias telling the types apart
-        self.in_surface = nn.Linear(input_states * lat_channels_surface, hid_channels)
-        self.in_ocean = nn.Linear(input_states * lat_channels_ocean * levels, hid_channels)
-        self.in_era5 = nn.Linear(lat_channels_era5, hid_channels)
-        self.out_surface = nn.Linear(hid_channels, lat_channels_surface)
-        self.out_ocean = nn.Linear(hid_channels, lat_channels_ocean * levels)
+        else:
+            self.in_surface = nn.Linear(input_states * lat_channels_surface, hid_channels)
+            self.in_ocean = nn.Linear(input_states * lat_channels_ocean * levels, hid_channels)
+            self.in_era5 = nn.Linear(lat_channels_era5, hid_channels)
+            self.out_surface = nn.Linear(hid_channels, lat_channels_surface)
+            self.out_ocean = nn.Linear(hid_channels, lat_channels_ocean * levels)
 
-        # Zero outputs at initialization: with increments, the processor starts as persistence
-        for layer in (self.out_surface, self.out_ocean):
-            nn.init.zeros_(layer.weight)
-            nn.init.zeros_(layer.bias)
+            # Zero outputs at initialization: with increments, the processor starts as persistence
+            for layer in (self.out_surface, self.out_ocean):
+                nn.init.zeros_(layer.weight)
+                nn.init.zeros_(layer.bias)
 
         # Std of the daily increments of each channel (and level), set before training and saved with the weights
         if increments_scale:
@@ -479,10 +507,10 @@ class Processor(nn.Module):
         # 'joint': all the tokens in a single sequence, with full self-attention in every block
         # 'triple': ERA5, surface and ocean in three transformers, the surface and the ocean reading ERA5 and each other
         # In both, the noise and the date modulate every normalization layer
-        block = GroupedDiTBlock if variant == "joint" else DiTCrossBlock
+        block = GroupedDiTBlock if variant in ("joint", "cells") else DiTCrossBlock
         config = {
-            "mod_features": mod_features + date_features,
-            "pos_channels": 3,
+            "mod_features": modulation,
+            "pos_channels": 2 if variant == "cells" else 3,
             "attention_heads": attention_heads,
             **kwargs,
         }
@@ -499,7 +527,7 @@ class Processor(nn.Module):
 
         self.out_norm = nn.RMSNorm(hid_channels, elementwise_affine=False, eps=1e-5)
         self.out_ada_zero = nn.Sequential(
-            nn.Linear(mod_features + date_features, 2 * hid_channels),
+            nn.Linear(modulation, 2 * hid_channels),
             Rearrange("... (n C) -> n ... 1 C", n=2),
         )
         self.out_ada_zero[0].weight.data.mul_(1e-2)
@@ -521,6 +549,10 @@ class Processor(nn.Module):
             persistent=False,
         )
         self.register_buffer("positions_era5", positions_era5, persistent=False)
+        if variant == "cells":
+            self.register_buffer(
+                "positions_cells", _positions(self.shape_surface), persistent=False
+            )
 
     def forward(
         self,
@@ -553,7 +585,12 @@ class Processor(nn.Module):
 
         # One noise vector per member, joined to the date to modulate every block
         noise = torch.randn(len(z_inp_s), self.mod_features, device=z_inp_s.device)
-        mod = torch.cat([noise, date[:, : self.date_features]], dim=-1)
+        date = date[:, : self.date_features]
+        mod = torch.cat([noise, date if self.date_proj is None else self.date_proj(date)], dim=-1)
+
+        if self.variant == "cells":
+            z_out_s, z_out_o = self._forward_cells(z_inp_s, z_inp_o, z_f, mod)
+            return z_out_s.unflatten(0, (batch, members)), z_out_o.unflatten(0, (batch, members))
 
         # The previous states of a token are stacked along its channels, (B * E, T, N * C)
         h = torch.cat(
@@ -647,6 +684,53 @@ class Processor(nn.Module):
             z_out_o = z_inp_o[:, -1] + z_out_o
 
         return z_out_s.unflatten(0, (batch, members)), z_out_o.unflatten(0, (batch, members))
+
+    def _forward_cells(
+        self, z_inp_s: Tensor, z_inp_o: Tensor, z_f: Tensor, mod: Tensor
+    ) -> tuple[Tensor, Tensor]:
+        r"""Forecast with one token per latent cell, all the channels of the cell concatenated.
+
+        Arguments:
+            z_inp_s : Previous latent surface states, repeated for the members (B * E, N, C_s, Y', X').
+            z_inp_o : Previous latent ocean states, repeated for the members (B * E, N, C_o, Z', Y', X').
+            z_f     : Latent ERA5 forcing of the forecasted day (B * E, C_f, Y', X').
+            mod     : Modulation vector, noise and date (B * E, D).
+
+        Returns:
+            z_out_s : Next latent surface states (B * E, C_s, Y', X').
+            z_out_o : Next latent ocean states (B * E, C_o, Z', Y', X').
+        """
+
+        # The channels of a cell: surface and ocean of the previous days, forcing, static fields (B * E, C_in, Y', X')
+        x = torch.cat(
+            [
+                z_inp_s.flatten(1, 2),
+                z_inp_o.flatten(1, 3),
+                z_f,
+                self.static.expand(len(z_f), *self.static.shape).to(z_f.dtype),
+            ],
+            dim=1,
+        )
+        h = self.in_cells(x.flatten(2).transpose(1, 2))
+
+        for block in self.blocks:
+            h = block(h, mod, pos=self.positions_cells)
+
+        a, b = self.out_ada_zero(mod)
+        y = (
+            self.out_cells((a + 1) * self.out_norm(h) + b)
+            .transpose(1, 2)
+            .unflatten(2, self.shape_surface)
+        )
+        z_out_s, z_out_o = y.split(self.lat_channels, dim=1)
+        z_out_o = z_out_o.unflatten(1, (-1, self.shape_ocean[0]))
+
+        # The increment is added to the last input state
+        if self.increments:
+            z_out_s = z_inp_s[:, -1] + z_out_s
+            z_out_o = z_inp_o[:, -1] + z_out_o
+
+        return z_out_s, z_out_o
 
 
 class ProcessorRollout(nn.Module):

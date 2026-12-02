@@ -3,6 +3,7 @@ r"""Spatial masks, mesh, statistics and loss weights for the Black Sea dataset."
 __all__ = [
     "get_weights_mask",
     "get_weights_mesh",
+    "get_weights_cells",
     "get_weights_date",
     "get_weights_conditioning",
     "get_weights_stats",
@@ -284,6 +285,38 @@ def get_weights_mesh(
     mesh_surface = mesh_ocean[:4, 0].clone()
 
     return _prepare(mesh_surface, dim, device), _prepare(mesh_ocean, dim, device)
+
+
+def get_weights_cells(
+    cell: int = 8,
+    *,
+    device: torch.device | str | None = None,
+) -> Tensor:
+    r"""Build the static fields of every cell of the latent grid, each cell covering cell × cell points of the grid.
+
+    Arguments:
+        cell   : Side of a latent cell, in points of the grid (the product of the strides of the encoders).
+        device : Target device ("cpu" or "cuda").
+
+    Returns:
+        static : Sea fraction, depth of the water column (sea levels over all levels, averaged over the sea points),
+                 and sin/cos of the latitude and longitude, of each cell (6, Y / cell, X / cell).
+    """
+
+    mask = torch.tensor(_mask_dataarray().values, dtype=torch.float32)
+    sea = mask[0]
+    levels = mask.sum(dim=0) / len(mask)
+    mesh_surface, _ = get_weights_mesh()
+
+    def pool(x: Tensor) -> Tensor:
+        return torch.nn.functional.avg_pool2d(x[None], cell)[0]
+
+    # The depth of a cell averages its sea points only, a cell without sea getting 0
+    fraction = pool(sea[None])
+    depth = pool((levels * sea)[None]) / fraction.clamp(min=1e-6)
+    static = torch.cat([fraction, depth, pool(mesh_surface)])
+
+    return static.to(device) if device is not None else static
 
 
 def get_weights_date(

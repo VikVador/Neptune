@@ -384,3 +384,55 @@ def test_processor_rollout_single_day() -> None:
     z_ref_s, z_ref_o = processor(z_inp_s, z_inp_o, z_f, date, members=3)
 
     assert torch.allclose(z_out_s[:, :, 0], z_ref_s) and torch.allclose(z_out_o[:, :, 0], z_ref_o)
+
+
+def _cells(monkeypatch: pytest.MonkeyPatch) -> Processor:
+    r"""Tiny processor with one token per latent cell, random static fields and random outputs, in evaluation mode."""
+
+    import neptune.model.processor as module
+
+    monkeypatch.setattr(module, "get_weights_cells", lambda: torch.randn(6, Y, X))
+    torch.manual_seed(0)
+    processor = Processor(
+        variant="cells", absolute_positions=False, date_projection=4, **CONFIG
+    ).eval()
+    torch.nn.init.normal_(processor.out_cells.weight, std=0.1)
+
+    return processor
+
+
+def test_processor_cells_typical(monkeypatch: pytest.MonkeyPatch) -> None:
+    r"""Determines if one token per latent cell gives forecasts of the right shapes, a cell seeing its whole column."""
+
+    processor = _cells(monkeypatch)
+    z_inp_s, z_inp_o, z_f, date = _inputs(2)
+
+    with torch.no_grad():
+        torch.manual_seed(1)
+        z_out_s, z_out_o = processor(z_inp_s, z_inp_o, z_f, date, members=3)
+
+        # Changing the deepest ocean level of one cell changes the forecast of the surface of that cell
+        z_inp_o[:, :, :, -1, 0, 0] += 1.0
+        torch.manual_seed(1)
+        z_new_s, _ = processor(z_inp_s, z_inp_o, z_f, date, members=3)
+
+    assert processor.in_cells.in_features == N * (C_S + C_O * Z) + C_F + 6
+    assert z_out_s.shape == (2, 3, C_S, Y, X) and z_out_o.shape == (2, 3, C_O, Z, Y, X)
+    assert not torch.allclose(z_new_s[..., 0, 0], z_out_s[..., 0, 0])
+
+
+def test_processor_cells_date(monkeypatch: pytest.MonkeyPatch) -> None:
+    r"""Determines if the projected date changes the forecast, and if the cells refuse a factorized attention."""
+
+    processor = _cells(monkeypatch)
+    z_inp_s, z_inp_o, z_f, date = _inputs(1)
+
+    with torch.no_grad():
+        torch.manual_seed(1)
+        z_s_a, _ = processor(z_inp_s, z_inp_o, z_f, date)
+        torch.manual_seed(1)
+        z_s_b, _ = processor(z_inp_s, z_inp_o, z_f, -date)
+
+    assert processor.date_proj.out_features == 4 and not torch.allclose(z_s_a, z_s_b)
+    with pytest.raises(AssertionError):
+        Processor(variant="cells", attention="window", absolute_positions=False, **CONFIG)
