@@ -1,6 +1,7 @@
 r"""Training losses."""
 
 __all__ = [
+    "DynamicLoss",
     "loss_crps",
     "loss_crps_columns",
     "loss_crps_levels",
@@ -10,6 +11,10 @@ __all__ = [
     "loss_mse_levels",
     "loss_mse_uniform",
 ]
+
+import torch
+import torch.distributed as dist
+import torch.nn as nn
 
 from albus.metrics import continuous_ranked_probability_score
 from torch import Tensor
@@ -291,3 +296,84 @@ def loss_crps_columns(x: Tensor, x_pred: Tensor, mask: Tensor) -> Tensor:
     """
 
     return _mean_columns(_crps(x, x_pred), mask)
+
+
+class DynamicLoss(nn.Module):
+    r"""Creates the dynamic loss of Samudra 2, a mean squared error per variable and level weighted by its inverse.
+
+    References:
+        | Samudra 2: Scaling Ocean Emulators across Resolutions (Yuan et al., 2026), Section 3.4
+        | https://arxiv.org/abs/2606.02610
+
+    Arguments:
+        mask    : Land/sea mask, 1 on sea (1, [Z,] Y, X).
+        shape   : Number of variables and levels of the states (C, Z), Z = 1 for surface fields.
+        window  : Window W of the moving average of the inverse errors, in training forwards.
+        cap     : Largest ratio L between two weights.
+        factors : Fixed factor of each variable, on top of its dynamic weight (C), None for 1 everywhere.
+    """
+
+    def __init__(
+        self,
+        mask: Tensor,
+        shape: tuple[int, int],
+        window: int = 256,
+        cap: float = 20.0,
+        factors: Tensor | None = None,
+    ) -> None:
+        super().__init__()
+
+        assert window >= 1, f"ERROR - window must be at least 1, got {window}."
+        assert cap >= 1, f"ERROR - cap must be at least 1, got {cap}."
+
+        factors = torch.ones(shape[0]) if factors is None else torch.as_tensor(factors)
+
+        self.window, self.cap = window, cap
+        self.register_buffer("sea", mask.sum(dim=(-2, -1)).reshape(-1).to(torch.float32))
+        self.register_buffer("weights", torch.ones(shape, device=mask.device))
+        self.register_buffer("factors", factors.to(mask.device, torch.float32).view(-1, 1))
+
+    def forward(self, x: Tensor, x_pred: Tensor, mask: Tensor) -> Tensor:
+        r"""Compute the weighted mean squared error, and update the weights after each forward with gradients.
+
+        Arguments:
+            x      : True states (B, C, [Z,] Y, X).
+            x_pred : Predicted states (B, C, [Z,] Y, X).
+            mask   : Land/sea mask, 1 on sea (1, [Z,] Y, X).
+
+        Returns:
+            loss : Mean squared error of each variable and level, averaged with the weights (their mean being 1).
+        """
+
+        error = ((x_pred - x).square() * mask).sum(dim=(-2, -1)).mean(dim=0)
+        error = error.view(self.weights.shape) / self.sea.clamp(min=1)
+
+        # A level without any sea point is left out, instead of counting as a perfect level
+        valid = (self.sea > 0).expand_as(error)
+        weights = self.weights / self.weights[valid].mean() * self.factors
+        loss = (weights * error)[valid].mean()
+
+        if torch.is_grad_enabled():
+            self.update(error.detach(), valid)
+
+        return loss
+
+    @torch.no_grad()
+    def update(self, error: Tensor, valid: Tensor) -> None:
+        r"""Move the weights towards the inverse of the errors, Eq. (6) of Samudra 2, then cap their ratio.
+
+        Arguments:
+            error : Mean squared error of each variable and level (C, Z).
+            valid : Whether each level has sea points (C, Z).
+        """
+
+        # Every GPU keeps the same weights, from the errors of all of them
+        if dist.is_available() and dist.is_initialized():
+            dist.all_reduce(error, op=dist.ReduceOp.AVG)
+
+        inverse = torch.where(valid, 1 / error.clamp(min=1e-12), self.weights)
+        self.weights.mul_(self.window - 1).add_(inverse).div_(self.window)
+
+        # The paper caps the largest ratio at L, so that a channel with little signal is not over-amplified
+        largest = self.weights[valid].max()
+        self.weights.clamp_(min=largest / self.cap)

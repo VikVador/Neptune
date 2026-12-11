@@ -4,7 +4,7 @@ WandB:
     "mode"    : ["online"]
 
 Cluster:
-    "account"       : ["sail"]
+    "account"       : ["bsmfc"]
     "partition"     : ["ia"]
     "time"          : ["48:00:00"]
     "nodes"         : [1]

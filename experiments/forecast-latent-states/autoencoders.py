@@ -10,7 +10,6 @@ import torch
 import torch.distributed as dist
 import torch.nn as nn
 import wandb
-import xarray as xr
 
 from omegaconf import OmegaConf
 from pathlib import Path
@@ -32,11 +31,17 @@ import neptune.model.decoders
 import neptune.model.encoders
 import neptune.training
 
-from neptune.config import PATH_LATENTS, PATH_MODELS
-from neptune.data import DATASET_VARIABLES_OCEAN
+from neptune.config import PATH_MODELS
+from neptune.data import DATASET_CONDITIONING, DATASET_VARIABLES_OCEAN, DATASET_VARIABLES_SURFACE
 from neptune.data.dataloader import get_dataloaders
 from neptune.data.weights import get_weights_mask
-from neptune.loss import loss_gradient_columns, loss_mse_columns, loss_mse_levels, loss_mse_uniform
+from neptune.loss import (
+    DynamicLoss,
+    loss_gradient_columns,
+    loss_mse_columns,
+    loss_mse_levels,
+    loss_mse_uniform,
+)
 from neptune.model.decoders import Decoder
 from neptune.model.encoders import Encoder
 from neptune.tools import (
@@ -58,24 +63,29 @@ LOSSES = {
     "gradient" : loss_gradient_columns,
 }
 
+#
+# ----- Variables of each group, in the order of their channels
+#
+VARIABLES = {
+    "surface" : DATASET_VARIABLES_SURFACE,
+    "ocean"   : DATASET_VARIABLES_OCEAN,
+    "era5"    : DATASET_CONDITIONING,
+}
+
 
 class Autoencoder(nn.Module):
-    r"""Creates the autoencoder of a group, its latents standardized as the decoder learned to read them.
+    r"""Creates the autoencoder of a group, the decoder reading the latents of the encoder as they are.
 
     Arguments:
         encoder : Encoder of the group.
         decoder : Decoder of the group.
-        mean    : Mean of each latent channel, broadcast over the latent grid (C_z, [1,] 1, 1).
-        std     : Standard deviation of each latent channel, broadcast over the latent grid (C_z, [1,] 1, 1).
     """
 
-    def __init__(self, encoder: Encoder, decoder: Decoder, mean: Tensor, std: Tensor) -> None:
+    def __init__(self, encoder: Encoder, decoder: Decoder) -> None:
         super().__init__()
 
         self.encoder = encoder
         self.decoder = decoder
-        self.register_buffer("mean", mean)
-        self.register_buffer("std", std)
 
     def forward(self, x: Tensor) -> Tensor:
         r"""Encode states and decode them back.
@@ -87,7 +97,7 @@ class Autoencoder(nn.Module):
             x : Reconstructed states (B, C, [Z,] Y, X).
         """
 
-        return self.decoder((self.encoder(x) - self.mean) / self.std)
+        return self.decoder(self.encoder(x))
 
 
 def _build_model(config_state: dict, config_model: dict, device: torch.device) -> tuple[Autoencoder, dict, dict]:
@@ -118,14 +128,7 @@ def _build_model(config_state: dict, config_model: dict, device: torch.device) -
         config_decoder = {**OmegaConf.to_container(load_config(path_decoder)), "dropout": config_model["dropout"]}
         decoder        = load_weights(Decoder(**config_decoder), path_decoder, device="cpu")
 
-    # The latents keep the standardization the decoder was trained with, saved next to it once the latents are re-encoded
-    path_statistics = PATH_LATENTS / group / "statistics.zarr"
-    if config_state["decoder"] is not None and (PATH_MODELS / Path(config_state["decoder"]).parts[0] / "statistics-decoder.zarr").exists():
-        path_statistics = PATH_MODELS / Path(config_state["decoder"]).parts[0] / "statistics-decoder.zarr"
-    statistics = torch.as_tensor(xr.open_zarr(path_statistics)[group].values)
-    shape      = (-1,) + (1,) * len(decoder.shape)
-
-    model = Autoencoder(encoder, decoder, statistics[0].view(shape), statistics[1].view(shape))
+    model = Autoencoder(encoder, decoder)
 
     return model.to(device).train(), config_encoder, config_decoder
 
@@ -197,6 +200,8 @@ def training(
 
     group               = config_model["group"]
     loss_name           = config_training.get("loss", "uniform")
+    # The dynamic loss changes its weights, so the best checkpoint is chosen on a fixed loss
+    loss_selection      = config_training.get("loss_validation", loss_name)
     saving              = config_state["saving"]
     batch_size_per_step = config_training["batch_size_per_step"]
     batch_size_per_gpu  = config_training["batch_size_per_gpu"]
@@ -216,14 +221,20 @@ def training(
         functions["columns_gradient"] = lambda x, x_pred, mask: loss_mse_columns(x, x_pred, mask) + gradient * loss_gradient_columns(x, x_pred, mask)
 
     # Security
-    assert loss_name in functions, f"ERROR - loss must be one of {list(functions)}, got {loss_name}."
-    assert loss_name in ("uniform", "levels") or group == "ocean", f"ERROR - The surface has no water columns, got {loss_name}."
+    assert loss_name in functions or loss_name == "dynamic", f"ERROR - loss must be one of {list(functions)} or dynamic, got {loss_name}."
+    assert loss_name in ("uniform", "levels", "dynamic") or group == "ocean", f"ERROR - The surface has no water columns, got {loss_name}."
     samples_per_step = batch_size_per_gpu * world_size
     assert samples_validation % samples_per_step == 0, f"ERROR - samples_validation must be a multiple of {samples_per_step}, got {samples_validation}."
 
     model, config_encoder, config_decoder = _build_model(config_state, config_model, device)
     mask_surface, mask_ocean              = get_weights_mask(device=device)
     mask                                  = {"surface": mask_surface, "ocean": mask_ocean, "era5": torch.ones_like(mask_surface)}[group]
+
+    # The dynamic loss of Samudra 2, one weight per variable and level, the surface fields having a single level
+    factors              = config_training.get("variable_weights", {})
+    factors              = torch.tensor([float(factors.get(v, 1.0)) for v in VARIABLES[group]])
+    levels               = mask.shape[-3] if mask.dim() == 4 else 1
+    functions["dynamic"] = DynamicLoss(mask, (len(VARIABLES[group]), levels), config_training.get("dynamic_window", 256), config_training.get("dynamic_cap", 20.0), factors)
 
     # The run is named after the group and the encoder it starts from, the jobs of a same training sharing its name
     run_name   = generate_run_name(f"AE_{group}_lc{model.encoder.lat_channels}", Path(config_state["encoder"]).parts[0], get_run_id())
@@ -315,12 +326,15 @@ def training(
         scheduler.load_state_dict(state["scheduler"])
         if "scaler" in state:
             scaler.load_state_dict(state["scaler"])
+        if "loss_weights" in state:
+            functions[loss_name].weights.copy_(state["loss_weights"])
 
     loss_accumulator     = 0.0
     loss_logging         = 0.0
     losses_validation    = []           if state is None else state["losses_validation"]
     loss_validation_best = float("inf") if state is None else state["loss_validation_best"]
-    names                = {"surface": ("uniform", "levels"), "ocean": tuple(dict.fromkeys((*LOSSES, loss_name))), "era5": ("uniform",)}[group]
+    names                = {"surface": ("uniform", "levels"), "ocean": tuple(LOSSES), "era5": ("uniform",)}[group]
+    names                = tuple(dict.fromkeys((*names, loss_name, loss_selection)))
 
     if is_distributed:
         dist.barrier(device_ids=[local_rank] if device.type == "cuda" else None)
@@ -378,7 +392,7 @@ def training(
 
             if is_distributed:
                 metrics = {name: reduce_mean(value, device) for name, value in metrics.items()}
-            loss_validation = metrics[loss_name]
+            loss_validation = metrics[loss_selection]
             losses_validation.append(loss_validation)
 
             if rank == 0:
@@ -406,6 +420,7 @@ def training(
                 "losses_validation"    : losses_validation,
                 "loss_validation_best" : loss_validation_best,
                 "scaler"               : scaler.state_dict(),
+                **({"loss_weights": functions[loss_name].weights} if loss_name == "dynamic" else {}),
             })
 
         if stop:
