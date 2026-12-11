@@ -60,9 +60,9 @@ def _build_model(
 
     if checkpoint_name is not None:
         ckpt_path = PATH_MODELS / checkpoint_name
-        # The dropout of a fine-tuning comes from its own configuration, the other kwargs from the checkpoint
+        # The dropout and the checkpointing of a fine-tuning come from its own configuration, the rest from the checkpoint
         config    = OmegaConf.to_container(load_config(ckpt_path))
-        config    = {**config, **{key: config_model[key] for key in ("dropout",) if key in config_model}}
+        config    = {**config, **{key: config_model[key] for key in ("dropout", "checkpointing") if key in config_model}}
         model     = load_weights(Processor(**config).to(device), ckpt_path, device=str(device)).train()
     else:
         config = config_model
@@ -268,7 +268,7 @@ def training(
     positions     = "" if config.get("rope", False) and config.get("absolute_positions", True) else "_norope" if config.get("absolute_positions", True) else "_ropeonly"
     target        = "dzs" if config.get("increments_scale") else "dz" if config.get("increments", True) else "z"
     years         = "" if years_training is None else f"_y{min(years_training)}" + ("" if len(years_training) == 1 else f"-{max(years_training)}")
-    run_name      = generate_run_name(f"PRO_{model.variant}_hc{config.get('hid_channels', 1024)}_hb{config.get('hid_blocks', 16)}_ff{config.get('ffn_factor', 4)}{'_col' if config.get('ocean_columns') else ''}{attention}{positions}_{target}{years}{f'_ro{rollout_days}' if rollout_days > 1 else ''}", previous_name, get_run_id())
+    run_name      = generate_run_name(f"PRO_{model.variant}_hc{config.get('hid_channels', 1024)}_hb{config.get('hid_blocks', 16)}_ff{config.get('ffn_factor', 4)}{'_col' if config.get('ocean_columns') else ''}{attention}{positions}_{target}{years}{f'_ro{rollout_days}' if rollout_days > 1 else ''}{f'_m{members}' if members != 2 else ''}", previous_name, get_run_id())
     run_path      = PATH_MODELS / run_name
 
     # A job restarted after a crash or a time limit always resumes exactly where its run stopped
