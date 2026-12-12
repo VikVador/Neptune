@@ -1,0 +1,44 @@
+WandB:
+    "entity"  : ["sail-nyu"]
+    "project" : ["neptune-training-autoencoders"]
+    "mode"    : ["online"]
+
+Cluster:
+    "account"       : ["bsmfc"]
+    "partition"     : ["ia"]
+    "time"          : ["48:00:00"]
+    "nodes"         : [1]
+    "cpus-per-node" : [32]
+    "gpus-per-node" : [4]
+    "ram-per-node"  : ["240GB"]
+    "restarts"      : [3]
+
+State:
+    "saving"  : [true]
+    "encoder" : ["AE_surface_lc32__801C_13D4/encoder/best-validation"]
+    "decoder" : ["AE_surface_lc32__801C_13D4/decoder/best-validation"]
+
+Training:
+    "loss"                : ["dynamic"]
+    "loss_validation"     : ["uniform"]
+    "dynamic_window"      : [256]
+    "dynamic_cap"         : [20.0]
+    "batch_size_per_step" : [32]
+    "batch_size_per_gpu"  : [8]
+    "samples_validation"  : [128]
+    "steps_update"        : [600000]
+    "steps_logging"       : [4]
+    "steps_validation"    : [128]
+    "steps_checkpoint"    : [128]
+    "stopping_window"     : [16]
+    "stopping_threshold"  : [0.005]
+    "num_workers"         : [7]
+    "prefetch_factor"     : [1]
+    "warmup_steps"        : [512]
+    "learning_rate_start" : [0.00001]
+    "learning_rate_peak"  : [0.00003]
+    "learning_rate_end"   : [0.000001]
+
+Model:
+    "group"   : ["surface"]
+    "dropout" : [0.02]

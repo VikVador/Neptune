@@ -1,0 +1,17 @@
+Cluster:
+    "account"   : ["bsmfc"]
+    "partition" : ["ia"]
+    "time"      : ["04:00:00"]
+    "cpus"      : [8]
+    "gpus"      : [1]
+    "ram"       : ["60GB"]
+
+Checkpoints:
+    "surface" : ["AE_surface_lc32__D4E8_801C/encoder/best-validation"]
+    "ocean"   : [null]
+    "era5"    : [null]
+
+Encoding:
+    "batch_size"      : [4]
+    "num_workers"     : [7]
+    "prefetch_factor" : [2]

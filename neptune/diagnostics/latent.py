@@ -119,7 +119,7 @@ def load_decoder(run: str, group: str, device: str) -> nn.Module:
         device : Target device.
 
     Returns:
-        decoder : Decoder in evaluation mode, moving the latents to its own standardization when it differs.
+        decoder : Decoder in evaluation mode, reading the standardized latents of the processor.
     """
 
     folder = (
@@ -129,16 +129,11 @@ def load_decoder(run: str, group: str, device: str) -> nn.Module:
     )
     decoder = load(folder / "best-validation", Decoder, device=device).eval()
 
-    # Once the latents are re-encoded, a decoder keeps the standardization of its training next to it
-    path = PATH_MODELS / run / "statistics-decoder.zarr"
-    if not path.exists():
-        return decoder
-
+    # The decoder reads the raw latents, the processor their standardization by the training statistics
     mean, std = xr.open_zarr(PATH_LATENTS / group / "statistics.zarr")[group].values
-    mean_decoder, std_decoder = xr.open_zarr(path)[group].values
     shape = (-1,) + (1,) * len(decoder.shape)
-    scale = torch.as_tensor(std / std_decoder).view(shape)
-    shift = torch.as_tensor((mean - mean_decoder) / std_decoder).view(shape)
+    scale = torch.as_tensor(std).view(shape)
+    shift = torch.as_tensor(mean).view(shape)
 
     return Restandardized(decoder, scale, shift).to(device).eval()
 
