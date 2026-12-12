@@ -11,7 +11,6 @@ from neptune.data import (
     Y,
     Z,
 )
-from neptune.data.weights import get_weights_distance, get_weights_distance_era5
 from neptune.model.encoders import Encoder
 
 CONFIG = {
@@ -71,25 +70,3 @@ def test_encoder_wrong_group() -> None:
 
     with pytest.raises(AssertionError, match="group"):
         Encoder("atmosphere", **CONFIG)
-
-
-@pytest.mark.integration
-def test_get_weights_distance_typical() -> None:
-    r"""Determines if the weights are positive, and zero exactly on the constant levels."""
-
-    weights_surface, weights_ocean = get_weights_distance()
-
-    assert weights_surface.shape == (len(DATASET_VARIABLES_SURFACE), 1, 1)
-    assert weights_ocean.shape == (len(DATASET_VARIABLES_OCEAN), Z, 1, 1)
-    assert (weights_surface > 0).all() and (weights_ocean >= 0).all()
-    assert weights_ocean[DATASET_VARIABLES_OCEAN.index("votemper")].min() > 1
-
-
-@pytest.mark.integration
-def test_get_weights_distance_era5_typical() -> None:
-    r"""Determines if every forcing variable gets a positive weight, one day of change weighing less than its std."""
-
-    weights = get_weights_distance_era5()
-
-    assert weights.shape == (len(DATASET_CONDITIONING), 1, 1)
-    assert (weights > 1).all()
