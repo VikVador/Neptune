@@ -2,7 +2,7 @@ r"""Tests for neptune.loss."""
 
 import torch
 
-from neptune.loss import loss_crps, loss_crps_rollout
+from neptune.loss import DynamicLoss, loss_crps, loss_crps_rollout
 
 
 def test_loss_crps_typical() -> None:
@@ -74,3 +74,49 @@ def test_loss_crps_rollout_typical() -> None:
 
     assert torch.allclose(torch.stack(first), torch.stack(days[0]))
     assert torch.allclose(torch.stack(mean), torch.tensor(days).mean(dim=0))
+
+
+def test_dynamic_loss_typical() -> None:
+    r"""Determines if the weights move towards the inverse errors, so that a small error ends up weighing more."""
+
+    mask = torch.ones(1, 2, 2, 2)
+    loss = DynamicLoss(mask, (1, 2), window=1, cap=100.0)
+    x, x_pred = torch.zeros(1, 1, 2, 2, 2), torch.zeros(1, 1, 2, 2, 2, requires_grad=True)
+    with torch.no_grad():
+        x_pred[:, :, 0] = 1.0  # Error 1 on the first level
+        x_pred[:, :, 1] = 0.5  # Error 0.25 on the second level
+
+    assert torch.isclose(loss(x, x_pred, mask), torch.tensor(0.625))  # Equal weights at first
+    assert torch.allclose(
+        loss.weights, torch.tensor([[1.0, 4.0]])
+    )  # Window 1, the inverse errors at once
+    assert torch.isclose(loss(x, x_pred, mask), torch.tensor(0.4))  # (0.4 * 1 + 1.6 * 0.25) / 2
+
+
+def test_dynamic_loss_edge() -> None:
+    r"""Determines if a level without sea is left out, the ratio of the weights capped, and the validation frozen."""
+
+    mask = torch.ones(1, 3, 2, 2)
+    mask[:, 2] = 0
+    loss = DynamicLoss(mask, (1, 3), window=1, cap=2.0)
+    x, x_pred = torch.zeros(1, 1, 3, 2, 2), torch.ones(1, 1, 3, 2, 2)
+    x_pred[:, :, 1] = 0.1  # Error 0.01, an inverse 100 times larger than the first level
+
+    with torch.no_grad():
+        loss(x, x_pred, mask)
+    assert torch.equal(loss.weights, torch.ones(1, 3))
+
+    assert torch.isfinite(loss(x, x_pred.requires_grad_(), mask))
+    assert torch.isclose(loss.weights[0, 1] / loss.weights[0, 0], torch.tensor(2.0))
+
+
+def test_dynamic_loss_surface_factors() -> None:
+    r"""Determines if surface fields count as a single level and the fixed factors multiply the weights."""
+
+    mask = torch.ones(1, 2, 2)
+    loss = DynamicLoss(mask, (2, 1), window=1, cap=100.0, factors=torch.tensor([2.0, 1.0]))
+    x, x_pred = torch.zeros(1, 2, 2, 2), torch.ones(1, 2, 2, 2)  # Error 1 for both variables
+
+    with torch.no_grad():
+        assert torch.isclose(loss(x, x_pred, mask), torch.tensor(1.5))  # (2 * 1 + 1 * 1) / 2
+    assert loss.weights.shape == (2, 1)

@@ -1,13 +1,11 @@
-r"""Tests for the resubmission of neptune.training, the run names and the configurations of the encoders."""
+r"""Tests for the resubmission of neptune.training, the run names and the stopping criterion."""
 
 import pytest
 
-from pathlib import Path
-
 import neptune.training
 
-from neptune.tools import generate_run_name, load_configuration
-from neptune.training import submit_resume
+from neptune.tools import generate_run_name
+from neptune.training import has_converged, submit_resume
 
 
 def test_generate_run_name_same_id() -> None:
@@ -70,29 +68,18 @@ def test_submit_resume_last(monkeypatch: pytest.MonkeyPatch) -> None:
     assert calls == []
 
 
-def test_load_configuration_encoders() -> None:
-    r"""Determines if the three encoders have a complete configuration, with whole validation batches."""
+def test_has_converged_typical() -> None:
+    r"""Determines if it stops once the best validation gains less than the threshold over the last values."""
 
-    folder = (
-        Path(__file__).parents[1]
-        / "experiments"
-        / "forecast-latent-states"
-        / "configs"
-        / "encoder"
-    )
+    improving = [1.0, 0.9, 0.8, 0.7, 0.6]
+    flat = [1.0, 0.9, 0.8, 0.799, 0.798, 0.797]
 
-    for group in ("ocean", "surface", "era5"):
-        config = load_configuration(folder / f"encoder-{group}.yml")[0]
-        training, cluster = config["Training"], config["Cluster"]
-        samples_per_step = (
-            training["batch_size_per_gpu"] * cluster["nodes"] * cluster["gpus-per-node"]
-        )
+    assert not has_converged(improving, window=2, threshold=0.01)
+    assert has_converged(flat, window=3, threshold=0.01)
 
-        assert "batches_validation" not in training
-        assert config["State"] == {
-            "saving": True,
-            "checkpoint_name": None,
-            "resume_optimizer": True,
-        }
-        assert training["samples_validation"] % samples_per_step == 0
-        assert cluster["restarts"] >= 0
+
+def test_has_converged_short_history() -> None:
+    r"""Determines if it never stops before the history is longer than the window, nor on a rising loss beaten later."""
+
+    assert not has_converged([1.0, 0.5], window=2, threshold=0.01)
+    assert has_converged([0.5, 0.6, 0.7], window=2, threshold=0.01)

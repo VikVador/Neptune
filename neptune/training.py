@@ -2,6 +2,7 @@ r"""Tools to resume a training on Slurm."""
 
 __all__ = [
     "get_run_id",
+    "has_converged",
     "submit_resume",
 ]
 
@@ -19,6 +20,30 @@ VARIABLES_TORCHRUN = (
     "GROUP_WORLD_SIZE", "ROLE_WORLD_SIZE", "MASTER_ADDR", "MASTER_PORT", "CUDA_VISIBLE_DEVICES",
 )
 # fmt: on
+
+
+def has_converged(history: list[float], window: int, threshold: float) -> bool:
+    r"""Determine if a validation loss stopped improving, its best value gaining less than a fraction over its last values.
+
+    Arguments:
+        history   : Validation losses, from the oldest to the newest.
+        window    : Number of last losses over which the best value must improve.
+        threshold : Relative improvement of the best value under which the training stops.
+
+    Returns:
+        converged : Whether the training can stop.
+    """
+
+    # Security
+    assert window > 0, f"ERROR - window must be positive, got {window}."
+    assert threshold > 0, f"ERROR - threshold must be positive, got {threshold}."
+
+    if len(history) <= window:
+        return False
+
+    best_before = min(history[:-window])
+
+    return (best_before - min(history[-window:])) / best_before < threshold
 
 
 def get_run_id() -> str | None:
