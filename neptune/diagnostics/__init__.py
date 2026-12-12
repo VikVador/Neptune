@@ -16,15 +16,10 @@ __all__ = [
 import cmocean.cm as cmo_cm
 import matplotlib.cm as plt_cm
 
-from neptune.data import DATASET_DATES_TEST, DATASET_DATES_VALIDATION
+from neptune.data.latents import SPLITS
 
 # fmt: off
 #
-SPLITS = {
-    "validation" : DATASET_DATES_VALIDATION,
-    "test"       : DATASET_DATES_TEST,
-}
-
 # Depths [m] separating the layers of the ocean, each level belonging to the layer of its depth
 LAYERS = [200]
 
@@ -62,9 +57,10 @@ TRANSLATIONS_METRICS = {
 }
 
 TRANSLATIONS_MODELS = {
-    "forecast"    : "Neptune",
-    "persistence" : "Persistence",
-    "climatology" : "Climatology",
+    "forecast"       : "Neptune",
+    "persistence"    : "Persistence",
+    "climatology"    : "Climatology",
+    "reconstruction" : "Reconstruction",
 }
 
 UNITS = {
@@ -84,8 +80,9 @@ UNITS = {
 }
 
 CMAPS_LINE_MODELS = {
-    "persistence" : "#808080",
-    "climatology" : "#000000",
+    "persistence"    : "#808080",
+    "climatology"    : "#000000",
+    "reconstruction" : "#009E73",
 }
 
 # Light for a null skill or spread and for a ratio of 1, darker away from them, per group of variables

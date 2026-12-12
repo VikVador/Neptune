@@ -11,8 +11,10 @@ from neptune.data import (
     Y,
     Z,
 )
+from neptune.diagnostics.latent import Unstandardized, rollout
 from neptune.diagnostics.metrics import _scores, _slice, forecast_ensemble
 from neptune.model import FGN
+from tests import test_processor as tiny
 from tests.test_fgn import CONFIG
 
 C_S = len(DATASET_VARIABLES_SURFACE)
@@ -66,3 +68,64 @@ def test_forecast_ensemble_typical() -> None:
     assert x_s.shape == (1, C_S, Y, X)
     assert x_o.shape == (1, C_O, Z, Y, X)
     assert not torch.equal(days[2][2][0], days[2][2][1])
+
+
+def test_rollout_typical(monkeypatch: pytest.MonkeyPatch) -> None:
+    r"""Determines if the latent rollout yields every day of every chunk, each step reading the previous forecast."""
+
+    processor = tiny._processor(monkeypatch)
+
+    # The processor records its inputs, the decoders being identities
+    inputs = []
+    forward = processor.forward
+    processor.forward = lambda z_s, z_o, *args, **kwargs: inputs.append(z_o.clone()) or forward(
+        z_s, z_o, *args, **kwargs
+    )
+
+    days, members, chunk = 3, 3, 2
+    yielded = list(
+        rollout(
+            processor,
+            torch.nn.Identity(),
+            torch.nn.Identity(),
+            torch.randn(tiny.N, tiny.C_S, tiny.Y, tiny.X),
+            torch.randn(tiny.N, tiny.C_O, tiny.Z, tiny.Y, tiny.X),
+            torch.randn(days, tiny.C_F, tiny.Y, tiny.X),
+            torch.randn(days, tiny.D_D),
+            members,
+            chunk,
+        )
+    )
+
+    assert [k for k, *_ in yielded] == [0, 1, 2, 0, 1, 2]
+    assert [len(x_s) for _, x_s, _ in yielded] == [2, 2, 2, 1, 1, 1]
+    assert yielded[0][2].shape == (2, tiny.C_O, tiny.Z, tiny.Y, tiny.X)
+
+    # The last input latent of a step is the forecast of the previous one
+    assert torch.allclose(inputs[1][:, -1], yielded[0][2])
+    assert torch.allclose(inputs[0][:, -1], inputs[1][:, -2])
+
+
+def test_unstandardized_typical() -> None:
+    r"""Determines if the decoder fed with standardized latents decodes them as the decoder fed with the raw latents."""
+
+    decoder = torch.nn.Conv2d(2, 3, 1)
+    decoder.shape = [4, 6]
+    mean, std = torch.tensor([1.0, -2.0]).view(-1, 1, 1), torch.tensor([2.0, 0.5]).view(-1, 1, 1)
+    z_raw = torch.randn(5, 2, 4, 6)
+
+    x = Unstandardized(decoder, mean, std)((z_raw - mean) / std)
+
+    assert torch.allclose(x, decoder(z_raw), atol=1e-5)
+
+
+def test_unstandardized_identity() -> None:
+    r"""Determines if the decoder fed with latents of zero mean and unit std is the decoder itself."""
+
+    decoder = torch.nn.Conv2d(2, 3, 1)
+    decoder.shape = [4, 6]
+    z = torch.randn(5, 2, 4, 6)
+
+    x = Unstandardized(decoder, torch.zeros(2, 1, 1), torch.ones(2, 1, 1))(z)
+
+    assert torch.allclose(x, decoder(z))

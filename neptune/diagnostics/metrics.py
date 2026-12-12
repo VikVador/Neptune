@@ -1,4 +1,4 @@
-r"""Ensemble forecasts of the FGN and their metrics, against the persistence and the daily climatology."""
+r"""Ensemble forecasts of the FGN, or of the latent forecaster, and their metrics against the baselines."""
 
 __all__ = [
     "load_forecaster",
@@ -26,27 +26,34 @@ from neptune.data.dataset import NeptuneDataset
 from neptune.data.weights import get_weights_conditioning, get_weights_mask
 from neptune.diagnostics import LAYERS, SPLITS, TRANSLATIONS_METRICS
 from neptune.diagnostics.geography import load_depth
+from neptune.diagnostics.latent import LatentForecaster
 from neptune.model import FGN
 
-# Forecast of the FGN and its baselines
-BASELINES = ["forecast", "persistence", "climatology"]
+# Forecast and its baselines, the reconstruction (decoded true latents) existing for the latent forecaster only
+BASELINES = ["forecast", "persistence", "climatology", "reconstruction"]
 
 
-def load_forecaster(checkpoint_name: str, split: str, days: int) -> tuple[FGN, NeptuneDataset]:
-    r"""Load a FGN and the windows of a split, its N previous states followed by `days` states.
+def load_forecaster(
+    checkpoint_name: str, split: str, days: int
+) -> tuple[FGN | LatentForecaster, NeptuneDataset]:
+    r"""Load a FGN, or a latent forecaster, and the windows of a split, its N previous states followed by `days` states.
 
     Arguments:
-        checkpoint_name : Name of the checkpoint in PATH_MODELS.
+        checkpoint_name : Name of the checkpoint in PATH_MODELS, or the runs of a processor and of its surface and
+                          ocean decoders joined by '+'.
         split           : Split of the dataset, 'validation' or 'test'.
         days            : Number of forecasted days K.
 
     Returns:
-        fgn     : FGN in evaluation mode, on the GPU if available.
+        fgn     : FGN or latent forecaster in evaluation mode, on the GPU if available.
         dataset : Standardized windows of the split.
     """
 
     device = "cuda" if torch.cuda.is_available() else "cpu"
-    fgn = load(PATH_MODELS / checkpoint_name, FGN, device=device).eval()
+    if "+" in checkpoint_name:
+        fgn = LatentForecaster(checkpoint_name, split)
+    else:
+        fgn = load(PATH_MODELS / checkpoint_name, FGN, device=device).eval()
     dataset = NeptuneDataset(*SPLITS[split], input_states=fgn.input_states, output_states=days)
 
     return fgn, dataset
@@ -80,6 +87,11 @@ def forecast_ensemble(
         x_s : Forecasted surface states of the members of the chunk, standardized (chunk, C_s, Y, X).
         x_o : Forecasted ocean states of the members of the chunk, standardized (chunk, C_o, Z, Y, X).
     """
+
+    # The latent forecaster reads the latents of the window from the date of its last input state
+    if isinstance(fgn, LatentForecaster):
+        yield from fgn.forecast(dates[0], len(dates), members, chunk)
+        return
 
     device = fgn.mask_surface.device
 
@@ -173,6 +185,14 @@ def compute_metrics(
             x_inp_s[-1].to(device), x_inp_o[-1].to(device)
         )
 
+        # The decoded true latents of the forecasted days, for the latent forecaster only
+        extras = []
+        if isinstance(fgn, LatentForecaster):
+            extras.append((
+                "reconstruction",
+                dataset.unstandardize(*fgn.reconstruct(dates[n - 1], days)),
+            ))
+
         # The errors of each day and their squares are summed over the members, on the CPU, by chunks of members
         sums = [None] * days
         for k, x_s, x_o in forecast_ensemble(
@@ -212,6 +232,7 @@ def compute_metrics(
                 for baseline, (y_s, y_o) in (
                     ("persistence", (persistence_s, persistence_o)),
                     ("climatology", (clim_s, clim_o)),
+                    *[(name, (r_s[k], r_o[k])) for name, (r_s, r_o) in extras],
                 )
             }
 
@@ -458,6 +479,7 @@ def aggregate_metrics(
     metrics |= {
         (baseline, "skill"): tuple(mse.sqrt() for mse in means[(baseline, "mse")])
         for baseline in BASELINES[1:]
+        if (baseline, "mse") in means
     }
 
     return metrics
