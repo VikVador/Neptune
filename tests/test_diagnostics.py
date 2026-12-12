@@ -11,7 +11,7 @@ from neptune.data import (
     Y,
     Z,
 )
-from neptune.diagnostics.latent import Restandardized, rollout
+from neptune.diagnostics.latent import Unstandardized, rollout
 from neptune.diagnostics.metrics import _scores, _slice, forecast_ensemble
 from neptune.model import FGN
 from tests import test_processor as tiny
@@ -106,30 +106,26 @@ def test_rollout_typical(monkeypatch: pytest.MonkeyPatch) -> None:
     assert torch.allclose(inputs[0][:, -1], inputs[1][:, -2])
 
 
-def test_restandardized_typical() -> None:
-    r"""Determines if a restandardized decoder decodes the raw latents as the decoder fed with its own standardization."""
+def test_unstandardized_typical() -> None:
+    r"""Determines if the decoder fed with standardized latents decodes them as the decoder fed with the raw latents."""
 
     decoder = torch.nn.Conv2d(2, 3, 1)
     decoder.shape = [4, 6]
-    mean, std = torch.tensor([1.0, -2.0]), torch.tensor([2.0, 0.5])
-    mean_decoder, std_decoder = torch.tensor([0.5, 1.0]), torch.tensor([1.0, 4.0])
-    scale = (std / std_decoder).view(-1, 1, 1)
-    shift = ((mean - mean_decoder) / std_decoder).view(-1, 1, 1)
+    mean, std = torch.tensor([1.0, -2.0]).view(-1, 1, 1), torch.tensor([2.0, 0.5]).view(-1, 1, 1)
     z_raw = torch.randn(5, 2, 4, 6)
 
-    x = Restandardized(decoder, scale, shift)((z_raw - mean.view(-1, 1, 1)) / std.view(-1, 1, 1))
-    x_ref = decoder((z_raw - mean_decoder.view(-1, 1, 1)) / std_decoder.view(-1, 1, 1))
+    x = Unstandardized(decoder, mean, std)((z_raw - mean) / std)
 
-    assert torch.allclose(x, x_ref, atol=1e-5)
+    assert torch.allclose(x, decoder(z_raw), atol=1e-5)
 
 
-def test_restandardized_identity() -> None:
-    r"""Determines if a restandardized decoder with the same standardization is the decoder itself."""
+def test_unstandardized_identity() -> None:
+    r"""Determines if the decoder fed with latents of zero mean and unit std is the decoder itself."""
 
     decoder = torch.nn.Conv2d(2, 3, 1)
     decoder.shape = [4, 6]
     z = torch.randn(5, 2, 4, 6)
 
-    x = Restandardized(decoder, torch.ones(2, 1, 1), torch.zeros(2, 1, 1))(z)
+    x = Unstandardized(decoder, torch.zeros(2, 1, 1), torch.ones(2, 1, 1))(z)
 
     assert torch.allclose(x, decoder(z))

@@ -2,7 +2,7 @@ r"""Latent forecaster, a processor rolled out in the latent space whose forecast
 
 __all__ = [
     "LatentForecaster",
-    "Restandardized",
+    "Unstandardized",
     "load_decoder",
     "rollout",
 ]
@@ -80,41 +80,41 @@ def rollout(
             )
 
 
-class Restandardized(nn.Module):
-    r"""Creates a decoder reading latents standardized otherwise than the latents it was trained with.
+class Unstandardized(nn.Module):
+    r"""Creates a decoder reading the latents standardized for the processor, brought back to the raw latents.
 
     Arguments:
-        decoder : Decoder of a group.
-        scale   : Ratio of the standard deviations, given over the decoder's, of each latent channel (C_z, [1,] 1, 1).
-        shift   : Difference of the means, given minus the decoder's, over the decoder's std (C_z, [1,] 1, 1).
+        decoder : Decoder of a group, trained on the raw latents.
+        mean    : Mean of each latent channel over the training split (C_z, [1,] 1, 1).
+        std     : Standard deviation of each latent channel over the training split (C_z, [1,] 1, 1).
     """
 
-    def __init__(self, decoder: Decoder, scale: Tensor, shift: Tensor) -> None:
+    def __init__(self, decoder: Decoder, mean: Tensor, std: Tensor) -> None:
         super().__init__()
 
         self.decoder = decoder
         self.shape = decoder.shape
-        self.register_buffer("scale", scale)
-        self.register_buffer("shift", shift)
+        self.register_buffer("mean", mean)
+        self.register_buffer("std", std)
 
     def forward(self, z: Tensor) -> Tensor:
-        r"""Decode latents after moving them to the standardization of the decoder.
+        r"""Decode standardized latents once brought back to the raw latents.
 
         Arguments:
-            z : Latent grids, standardized as the given latents (B, C_z, [Z',] Y', X').
+            z : Latent grids, standardized by the training statistics (B, C_z, [Z',] Y', X').
 
         Returns:
             x : Standardized states (B, C, [Z,] Y, X).
         """
 
-        return self.decoder(z * self.scale + self.shift)
+        return self.decoder(z * self.std + self.mean)
 
 
 def load_decoder(run: str, group: str, device: str) -> nn.Module:
-    r"""Load the best decoder of a run, trained alone or in an autoencoder, reading the latents of PATH_LATENTS.
+    r"""Load the best decoder of an autoencoder, reading the standardized latents of PATH_LATENTS.
 
     Arguments:
-        run    : Run of the decoder or of the autoencoder in PATH_MODELS.
+        run    : Run of the autoencoder in PATH_MODELS.
         group  : Group of variables, 'surface' or 'ocean'.
         device : Target device.
 
@@ -122,28 +122,22 @@ def load_decoder(run: str, group: str, device: str) -> nn.Module:
         decoder : Decoder in evaluation mode, reading the standardized latents of the processor.
     """
 
-    folder = (
-        PATH_MODELS / run / "decoder"
-        if (PATH_MODELS / run / "decoder").exists()
-        else PATH_MODELS / run
-    )
-    decoder = load(folder / "best-validation", Decoder, device=device).eval()
+    decoder = load(PATH_MODELS / run / "decoder" / "best-validation", Decoder, device=device)
 
     # The decoder reads the raw latents, the processor their standardization by the training statistics
-    mean, std = xr.open_zarr(PATH_LATENTS / group / "statistics.zarr")[group].values
+    statistics = xr.open_zarr(PATH_LATENTS / group / "statistics.zarr")[group].values
     shape = (-1,) + (1,) * len(decoder.shape)
-    scale = torch.as_tensor(std).view(shape)
-    shift = torch.as_tensor(mean).view(shape)
+    mean, std = (torch.as_tensor(values).view(shape) for values in statistics)
 
-    return Restandardized(decoder, scale, shift).to(device).eval()
+    return Unstandardized(decoder, mean, std).to(device).eval()
 
 
 class LatentForecaster(nn.Module):
     r"""Creates a forecaster rolling a latent processor out in the latent space and decoding each forecasted day.
 
     Arguments:
-        name  : Runs of the processor, of the surface decoder and of the ocean decoder (or their autoencoders) in
-                PATH_MODELS, joined by '+', whose best-validation weights are used.
+        name  : Runs of the processor and of the surface and ocean autoencoders in PATH_MODELS, joined by '+', whose
+                best-validation weights are used.
         split : Split of the latents, 'validation' or 'test'.
     """
 
