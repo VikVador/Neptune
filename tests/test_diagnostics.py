@@ -14,7 +14,6 @@ from neptune.data import (
 from neptune.diagnostics.latent import Restandardized, rollout
 from neptune.diagnostics.metrics import _scores, _slice, forecast_ensemble
 from neptune.model import FGN
-from neptune.model.processor import Processor
 from tests import test_processor as tiny
 from tests.test_fgn import CONFIG
 
@@ -71,13 +70,10 @@ def test_forecast_ensemble_typical() -> None:
     assert not torch.equal(days[2][2][0], days[2][2][1])
 
 
-def test_rollout_typical() -> None:
+def test_rollout_typical(monkeypatch: pytest.MonkeyPatch) -> None:
     r"""Determines if the latent rollout yields every day of every chunk, each step reading the previous forecast."""
 
-    torch.manual_seed(0)
-    processor = Processor(variant="joint", **tiny.CONFIG).eval()
-    for layer in (processor.out_surface, processor.out_ocean):
-        torch.nn.init.normal_(layer.weight, std=0.1)
+    processor = tiny._processor(monkeypatch)
 
     # The processor records its inputs, the decoders being identities
     inputs = []

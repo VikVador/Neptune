@@ -27,7 +27,7 @@ import neptune.model.processor
 import neptune.training
 
 from neptune.config import PATH_MODELS
-from neptune.data.latents import get_latent_dataloaders, load_increments_std
+from neptune.data.latents import get_latent_dataloaders
 from neptune.model.processor import Processor, ProcessorRollout
 from neptune.tools import (
     generate_run_name,
@@ -48,8 +48,8 @@ def _build_model(
     r"""Build a processor from scratch, or resume it from a checkpoint.
 
     Arguments:
-        config_model    : Constructor kwargs of the processor (variant, ...), used when training from scratch, and its
-                          dropout when fine-tuning a checkpoint.
+        config_model    : Constructor kwargs of the processor, used when training from scratch, and its dropout and
+                          checkpointing when fine-tuning a checkpoint.
         checkpoint_name : Name of the checkpoint to resume from (if applicable).
         device          : Target device.
 
@@ -66,44 +66,9 @@ def _build_model(
         model     = load_weights(Processor(**config).to(device), ckpt_path, device=str(device)).train()
     else:
         config = config_model
-        model  = Processor(**config)
-
-        # The scales of the increments are saved with the weights, a resumed model keeps its own
-        if config.get("increments_scale", False):
-            model.scale_surface.copy_(load_increments_std("surface"))
-            model.scale_ocean.copy_(load_increments_std("ocean"))
-
-        model = model.to(device)
+        model  = Processor(**config).to(device)
 
     return model, config
-
-
-def learning_rate_time(
-    step         : int,
-    progress     : float,
-    lr_start     : float,
-    lr_peak      : float,
-    lr_end       : float,
-    warmup_steps : int,
-) -> float:
-    r"""Compute the learning rate of a linear warmup over updates, then a cosine decay over a time budget.
-
-    Arguments:
-        step         : Optimizer step.
-        progress     : Fraction of the time budget spent, in [0, 1].
-        lr_start     : Learning rate at step 0.
-        lr_peak      : Learning rate at the end of the warmup.
-        lr_end       : Learning rate at the end of the budget.
-        warmup_steps : Number of updates of the warmup.
-
-    Returns:
-        lr : Learning rate of the next update.
-    """
-
-    if step < warmup_steps:
-        return lr_start + (lr_peak - lr_start) * step / warmup_steps
-
-    return lr_end + 0.5 * (lr_peak - lr_end) * (1 + math.cos(math.pi * min(progress, 1.0)))
 
 
 def validate(
@@ -186,7 +151,7 @@ def training(
     Arguments:
         config_state    : Saving option, checkpoint to resume from and whether its optimizer state is resumed too.
         config_training : Ensemble, batch sizes, optimizer steps, learning rate schedule, validation and stopping.
-        config_model    : Variant and architecture of the processor.
+        config_model    : Architecture of the processor.
         config_wandb    : Weights & Biases entity, project and mode.
         config_cluster  : Slurm resources and number of jobs that may resume the training after the first one.
     """
@@ -221,8 +186,6 @@ def training(
         warmup_steps,
         years_training,
         samples_fit,
-        time_budget,
-        minutes_validation,
         rollout_days,
     ) = (
         config_state["saving"],
@@ -247,8 +210,6 @@ def training(
         config_training["warmup_steps"],
         config_training.get("years_training"),
         config_training.get("samples_fit"),
-        config_training.get("time_budget"),
-        config_training.get("minutes_validation"),
         config_training.get("rollout_days", 1),
     )
 
@@ -263,12 +224,11 @@ def training(
 
     # The Weights & Biases run is named after the architecture, the jobs of a same training sharing its name
     previous_name = None if checkpoint_name is None else Path(checkpoint_name).parts[0]
-    # The target is the state (z), the increment (dz) or the increment scaled by its daily std (dzs)
-    attention     = {"global": "", "axial": "_axial", "window": "_win" + "x".join(str(w) for w in ([config.get("window_size", 8)] * 2 if isinstance(config.get("window_size", 8), int) else config["window_size"]))}[config.get("attention", "global")]
-    positions     = "" if config.get("rope", False) and config.get("absolute_positions", True) else "_norope" if config.get("absolute_positions", True) else "_ropeonly"
-    target        = "dzs" if config.get("increments_scale") else "dz" if config.get("increments", True) else "z"
+    # The target is the state (z) or the increment (dz), the positions coming from RoPE only or from the static fields only
+    positions     = "_ropeonly" if config.get("rope", False) else "_norope"
+    target        = "dz" if config.get("increments", True) else "z"
     years         = "" if years_training is None else f"_y{min(years_training)}" + ("" if len(years_training) == 1 else f"-{max(years_training)}")
-    run_name      = generate_run_name(f"PRO_{model.variant}_hc{config.get('hid_channels', 1024)}_hb{config.get('hid_blocks', 16)}_ff{config.get('ffn_factor', 4)}{'_col' if config.get('ocean_columns') else ''}{attention}{positions}_{target}{years}{f'_ro{rollout_days}' if rollout_days > 1 else ''}{f'_m{members}' if members != 2 else ''}", previous_name, get_run_id())
+    run_name      = generate_run_name(f"PRO_cells_hc{config.get('hid_channels', 1024)}_hb{config.get('hid_blocks', 16)}_ff{config.get('ffn_factor', 4)}{positions}_{target}{years}{f'_ro{rollout_days}' if rollout_days > 1 else ''}{f'_m{members}' if members != 2 else ''}", previous_name, get_run_id())
     run_path      = PATH_MODELS / run_name
 
     # A job restarted after a crash or a time limit always resumes exactly where its run stopped
@@ -300,7 +260,7 @@ def training(
         )
         wandb.log({
             "Informations/Trainable Parameters [M]" : sum(p.numel() for p in model.parameters()) / 1e6,
-            "Informations/Tokens"                   : sum(model.tokens),
+            "Informations/Tokens"                   : len(model.positions),
         })
         wandb.define_metric("*", step_metric="Informations/Steps Update")
     else:
@@ -423,16 +383,10 @@ def training(
         optimizer_step          += 1
         scheduler.step()
 
-        # The budget counts the training time only, the validations and the checkpoints excluded
+        # The training time excludes the validations and the checkpoints
         time_training += time.perf_counter() - time_start
         if is_distributed:
             time_training = reduce_mean(time_training, device)
-        out_of_time = time_budget is not None and time_training >= 60 * time_budget
-
-        # With a time budget, the cosine decay follows the fraction of the budget spent instead of the updates
-        if time_budget is not None:
-            for group in optimizer.param_groups:
-                group["lr"] = learning_rate_time(optimizer_step, time_training / (60 * time_budget), lr_start, lr_peak, lr_end, warmup_steps)
         learning_rate = optimizer.param_groups[0]["lr"]
 
         # Logging to console if not using WandB
@@ -462,12 +416,7 @@ def training(
 
         # Validation, on the same days and with the same noise each time, and saving the best models
         stop = False
-        if time_budget is None:
-            is_validation = optimizer_step % steps_validation == 0
-        else:
-            is_validation = out_of_time or time_training >= 60 * minutes_validation * (len(losses_validation) + 1)
-
-        if is_validation:
+        if optimizer_step % steps_validation == 0:
             losses     = validate(model, dataloader_validation, members_validation, device)
             losses_fit = None if dataloader_fit is None else validate(model, dataloader_fit, members_validation, device)
 
@@ -514,7 +463,7 @@ def training(
             stop = stopping_window is not None and has_converged(losses_validation, stopping_window, stopping_threshold)
 
         # Everything needed to resume from this exact update, also written at the very end to continue a finished run
-        is_last = stop or out_of_time or optimizer_step == steps_update
+        is_last = stop or optimizer_step == steps_update
         if saving and rank == 0 and (optimizer_step % steps_checkpoint == 0 or is_last):
             save(raw_model, config, run_path / "last")
             save_state(state_path, {
@@ -533,9 +482,6 @@ def training(
                 wandb.log({"Informations/Stopped Early": 1, "Informations/Steps Update": optimizer_step})
             break
 
-        if out_of_time:
-            break
-
         time_start = time.perf_counter()
 
     # Closing run
@@ -552,7 +498,7 @@ if __name__ == "__main__":
         "-c",
         type=str,
         required=True,
-        help="Path to the .yml configuration of the processor, e.g. configs/processor/processor-joint.yml.",
+        help="Path to the .yml configuration of the processor, e.g. configs/processor/processor-v4.yml.",
     )
 
     parser.add_argument(
@@ -587,7 +533,7 @@ if __name__ == "__main__":
     else:
         schedule_training(
             train,
-            name           = f"NEPT-PRO-{config['Model']['variant'].upper()}",
+            name           = "NEPT-PRO",
             config_cluster = config_cluster,
             modules        = [
                 neptune.data,
