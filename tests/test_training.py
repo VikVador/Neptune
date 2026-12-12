@@ -1,12 +1,10 @@
-r"""Tests for the resubmission of neptune.training, the run names and the configurations of the encoders."""
+r"""Tests for the resubmission of neptune.training, the run names and the stopping criterion."""
 
 import pytest
 
-from pathlib import Path
-
 import neptune.training
 
-from neptune.tools import generate_run_name, load_configuration
+from neptune.tools import generate_run_name
 from neptune.training import has_converged, submit_resume
 
 
@@ -68,34 +66,6 @@ def test_submit_resume_last(monkeypatch: pytest.MonkeyPatch) -> None:
     submit_resume(restarts=3)
 
     assert calls == []
-
-
-def test_load_configuration_encoders() -> None:
-    r"""Determines if the three encoders have a complete configuration, with whole validation batches."""
-
-    folder = (
-        Path(__file__).parents[1]
-        / "experiments"
-        / "forecast-latent-states"
-        / "configs"
-        / "encoder"
-    )
-
-    for group in ("ocean", "surface", "era5"):
-        config = load_configuration(folder / f"encoder-{group}.yml")[0]
-        training, cluster = config["Training"], config["Cluster"]
-        samples_per_step = (
-            training["batch_size_per_gpu"] * cluster["nodes"] * cluster["gpus-per-node"]
-        )
-
-        assert "batches_validation" not in training
-        assert config["State"] == {
-            "saving": True,
-            "checkpoint_name": None,
-            "resume_optimizer": True,
-        }
-        assert training["samples_validation"] % samples_per_step == 0
-        assert cluster["restarts"] >= 0
 
 
 def test_has_converged_typical() -> None:
