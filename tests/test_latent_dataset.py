@@ -110,14 +110,3 @@ def test_latent_dataset_years(path_latents: Path) -> None:
 
     with pytest.raises(AssertionError):
         LatentDataset("training", input_states=2, years=[2000, 2002])
-
-
-def test_compute_increments_std_typical(path_latents: Path) -> None:
-    r"""Determines if the std of the daily increments is the step of one day, in standardized units."""
-
-    # One day more is a step of 1 / 2 once standardized, the missing day being skipped
-    std_surface = latents.compute_increments_std("surface", days_step=1)
-    std_ocean = latents.compute_increments_std("ocean", days_step=1)
-
-    assert std_surface.shape == (3,) and std_ocean.shape == (5, 2)
-    assert np.allclose(std_surface, 0.5) and np.allclose(std_ocean, 0.5)

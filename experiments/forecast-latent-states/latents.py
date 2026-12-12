@@ -1,7 +1,4 @@
-r"""Encode every split of the dataset into latent states with the trained encoders, and compute the statistics of the latents.
-
-With --increments, compute instead the std of the daily increments of the standardized latents, once every group is encoded.
-"""
+r"""Encode every split of the dataset into latent states with the trained encoders, and compute the statistics of the latents."""
 
 import argparse
 import dask
@@ -17,31 +14,21 @@ from torch.utils.data import DataLoader
 import neptune.data
 import neptune.data.dataloader
 import neptune.data.dataset
-import neptune.data.latents
 import neptune.data.statistics
 import neptune.data.weights
 import neptune.model.encoders
 
 from neptune.config import PATH_LATENTS, PATH_MODELS
-from neptune.data import DATASET_DATES_TEST, DATASET_DATES_TRAINING, DATASET_DATES_VALIDATION
 from neptune.data.dataloader import _init_worker
 from neptune.data.dataset import NeptuneDataset
-from neptune.data.latents import compute_increments_std
+from neptune.data.latents import SPLITS
 from neptune.data.statistics import OnlineStats
 from neptune.model.encoders import Encoder
 from neptune.tools import freeze_modules, load_configuration
 
+
 # fmt: off
 #
-# ----- Splits of the dataset
-#
-SPLITS = {
-    "training"   : DATASET_DATES_TRAINING,
-    "validation" : DATASET_DATES_VALIDATION,
-    "test"       : DATASET_DATES_TEST,
-}
-
-
 def update_statistics(stats: list[OnlineStats], z: np.ndarray) -> None:
     r"""Update the statistics of each latent channel with a batch of latents.
 
@@ -70,20 +57,6 @@ def save_statistics(stats: list[OnlineStats], group: str, path: Path) -> None:
     )
 
     xr.Dataset({group: statistics}).to_zarr(path, mode="w")
-
-
-def save_increments_statistics(group: str, days_step: int) -> None:
-    r"""Save the std of the daily increments of the standardized latents of a group next to its statistics.
-
-    Arguments:
-        group     : Group of the latents, 'surface' or 'ocean'.
-        days_step : Step between the days of the training split used.
-    """
-
-    std  = compute_increments_std(group, days_step)
-    dims = ["channel", "level"] if std.ndim == 2 else ["channel"]
-
-    xr.Dataset({group: (dims, std)}).to_zarr(PATH_LATENTS / group / "statistics-increments.zarr", mode="w")
 
 
 def encode(
@@ -189,7 +162,7 @@ if __name__ == "__main__":
         "-c",
         type=str,
         required=True,
-        help="Path to the .yml configuration of the encoding, e.g. configs/latents.yml.",
+        help="Path to the .yml configuration of the encoding, e.g. configs/latents-autoencoders-v4.yml.",
     )
 
     parser.add_argument(
@@ -201,28 +174,8 @@ if __name__ == "__main__":
         help="Computation backend, 'slurm' for cluster-based scheduling and 'async' for local execution.",
     )
 
-    parser.add_argument(
-        "--increments",
-        action="store_true",
-        help="Compute the std of the daily increments of the surface and ocean latents instead of encoding.",
-    )
-
     args   = parser.parse_args()
     config = load_configuration(args.config)[0]
-
-    # One job for the two states forecasted, every group being already encoded
-    if args.increments:
-        freeze_modules([neptune.data, neptune.data.latents])
-
-        @job(**{k: v for k, v in config["Cluster"].items() if k not in ("gpus", "partition", "time")}, partition="debug", time="02:00:00")
-        def increments() -> None:
-            r"""Save the std of the daily increments of the surface and ocean latents, from one day in ten."""
-
-            for group in ("surface", "ocean"):
-                save_increments_statistics(group, days_step=10)
-
-        schedule(increments, name="NEPT-INCREMENTS", backend=args.backend, export="ALL")
-        raise SystemExit
 
     # One task per group and split, the groups without checkpoint being skipped
     tasks = [

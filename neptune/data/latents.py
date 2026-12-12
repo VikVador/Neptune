@@ -1,12 +1,8 @@
 r"""Dataset and dataloaders of the latent states, encoded by the trained encoders, to train the latent processor."""
 
 __all__ = [
-    "DecoderDataset",
     "LatentDataset",
-    "RolloutDataset",
-    "compute_increments_std",
     "get_latent_dataloaders",
-    "load_increments_std",
 ]
 
 import numpy as np
@@ -20,7 +16,6 @@ from torch.utils.data.distributed import DistributedSampler
 
 from neptune.config import PATH_LATENTS
 from neptune.data import DATASET_DATES_TEST, DATASET_DATES_TRAINING, DATASET_DATES_VALIDATION
-from neptune.data.dataset import NeptuneDataset
 
 # fmt: off
 #
@@ -177,163 +172,6 @@ class LatentDataset(Dataset):
             return z_s[:n], z_o[:n], z_f[0], date[0], z_s[n], z_o[n]
 
         return z_s[:n], z_o[:n], z_f, date, z_s[n:], z_o[n:]
-
-
-class DecoderDataset(Dataset):
-    r"""Creates a dataset pairing the standardized latents of a group with its standardized states of the same day.
-
-    Arguments:
-        split : Split of the latents, 'training', 'validation' or 'test'.
-        group : Group of variables, 'surface' or 'ocean'.
-    """
-
-    def __init__(self, split: str, group: str) -> None:
-        super().__init__()
-
-        # Security
-        assert group in ("surface", "ocean"), (
-            f"ERROR - group must be 'surface' or 'ocean', got {group}."
-        )
-
-        self.group = group
-        self.states = NeptuneDataset(*SPLITS[split], input_states=1, output_states=0, group=group)
-        self.latents = xr.open_zarr(PATH_LATENTS / group / f"{split}.zarr", chunks=None)[group]
-
-        # The latents were encoded from the same days, in the same order
-        days = [self.states.dates[i] for i in self.states.windows]
-        dates = [str(d)[:10] for d in self.latents.time.values]
-        assert dates == days, (
-            f"ERROR - The days of the {group} latents differ from the days of the {split} states."
-        )
-
-        statistics = xr.open_zarr(PATH_LATENTS / group / "statistics.zarr")[group].values
-        shape = (-1,) + (1,) * (self.latents.ndim - 2)
-        self.mean = torch.from_numpy(statistics[0]).view(shape)
-        self.std = torch.from_numpy(statistics[1]).view(shape)
-        self.latents = self.latents.variable
-
-    def __len__(self) -> int:
-        r"""Return the number of days.
-
-        Returns:
-            length : Number of days with a latent and a state.
-        """
-
-        return len(self.states)
-
-    def __getitem__(self, i: int) -> tuple[Tensor, Tensor]:
-        r"""Return the standardized latent and the standardized state of the i-th day.
-
-        Arguments:
-            i : Index of the day.
-
-        Returns:
-            z : Standardized latent (C_z, [Z',] Y', X').
-            x : Standardized state (C, [Z,] Y, X).
-        """
-
-        z = torch.from_numpy(np.asarray(self.latents[i], dtype=np.float32))
-        x_s, x_o, *_ = self.states[i]
-
-        return (z - self.mean) / self.std, (x_s if self.group == "surface" else x_o)[0]
-
-
-class RolloutDataset(Dataset):
-    r"""Creates a dataset pairing the latents of a trajectory, to forecast with the processor, with its true states.
-
-    Arguments:
-        split         : Split of the latents, 'training', 'validation' or 'test'.
-        input_states  : Number of previous states N given to the processor.
-        output_states : Number of forecasted days K.
-    """
-
-    def __init__(self, split: str, input_states: int = 2, output_states: int = 2) -> None:
-        super().__init__()
-
-        self.latents = LatentDataset(split, input_states, output_states=output_states)
-        self.states = NeptuneDataset(*SPLITS[split], input_states=1, output_states=output_states)
-
-        # The trajectories start on the same last input day in both, the days missing in one of them being left out
-        windows = {self.states.dates[w]: i for i, w in enumerate(self.states.windows)}
-        days = [str(d)[:10] for d in self.latents.dates.astype("datetime64[D]")]
-        self.pairs = [
-            (i, windows[days[t]]) for i, t in enumerate(self.latents.indices) if days[t] in windows
-        ]
-
-    def __len__(self) -> int:
-        r"""Return the number of trajectories.
-
-        Returns:
-            length : Number of trajectories with their latents and their states.
-        """
-
-        return len(self.pairs)
-
-    def __getitem__(self, i: int) -> tuple[Tensor, ...]:
-        r"""Return the latents of the i-th trajectory and its true states.
-
-        Arguments:
-            i : Index of the trajectory.
-
-        Returns:
-            z_inp_s : Previous surface latents, oldest first (N, C_s, Y', X').
-            z_inp_o : Previous ocean latents, oldest first (N, C_o, Z', Y', X').
-            z_f     : Forcing latents of the forecasted days (K, C_f, Y', X').
-            date    : Encoded date of the forecasted days (K, 2).
-            x_s     : True surface states of the forecasted days, standardized (K, C_s, Y, X).
-            x_o     : True ocean states of the forecasted days, standardized (K, C_o, Z, Y, X).
-        """
-
-        latent, state = self.pairs[i]
-        z_inp_s, z_inp_o, z_f, date, *_ = self.latents[latent]
-        _, _, x_s, x_o, *_ = self.states[state]
-
-        # A single forecasted day gets back its day axis
-        if self.latents.output_states == 1:
-            z_f, date = z_f[None], date[None]
-
-        return z_inp_s, z_inp_o, z_f, date, x_s, x_o
-
-
-def compute_increments_std(group: str, days_step: int = 10) -> np.ndarray:
-    r"""Compute the standard deviation of the daily increments of the standardized latents of a group.
-
-    Arguments:
-        group     : Group of the latents, 'surface', 'ocean' or 'era5'.
-        days_step : Step between the days of the training split used, every day if 1.
-
-    Returns:
-        std : Standard deviation of each channel, and of each level for the ocean (C, [Z']).
-    """
-
-    # Security
-    assert days_step > 0, f"ERROR - days_step must be positive, got {days_step}."
-
-    dataset = LatentDataset("training", input_states=1)
-    increments = []
-    for t in dataset.indices[::days_step]:
-        z = dataset._read(group, t, t + 2)
-        increments.append((z[1] - z[0]).flatten(-2).numpy())
-
-    # Moments over the days and the grid, (days, C, [Z',] Y' X') → (C, [Z'])
-    increments = np.stack(increments)
-
-    return np.sqrt(np.mean(increments**2, axis=(0, increments.ndim - 1))).astype(np.float32)
-
-
-def load_increments_std(group: str) -> Tensor:
-    r"""Load the standard deviation of the daily increments of the standardized latents of a group.
-
-    Arguments:
-        group : Group of the latents, 'surface' or 'ocean'.
-
-    Returns:
-        std : Standard deviation of each channel, and of each level for the ocean (C, [Z',] 1, 1).
-    """
-
-    std = xr.open_zarr(PATH_LATENTS / group / "statistics-increments.zarr")[group].values
-
-    return torch.from_numpy(std)[..., None, None]
 
 
 def get_latent_dataloaders(

@@ -16,15 +16,10 @@ __all__ = [
 import cmocean.cm as cmo_cm
 import matplotlib.cm as plt_cm
 
-from neptune.data import DATASET_DATES_TEST, DATASET_DATES_VALIDATION
+from neptune.data.latents import SPLITS
 
 # fmt: off
 #
-SPLITS = {
-    "validation" : DATASET_DATES_VALIDATION,
-    "test"       : DATASET_DATES_TEST,
-}
-
 # Depths [m] separating the layers of the ocean, each level belonging to the layer of its depth
 LAYERS = [200]
 
