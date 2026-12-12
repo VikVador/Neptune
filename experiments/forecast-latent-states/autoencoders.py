@@ -1,7 +1,4 @@
-r"""Fine-tune an encoder and its decoder jointly, as an autoencoder of a group of variables, with a mean squared error.
-
-The decoder of the ERA5 forcing is trained from scratch: it only serves to train its encoder, the forcing being never forecasted.
-"""
+r"""Fine-tune an encoder and its decoder jointly, as an autoencoder of a group of variables, with a mean squared error."""
 
 import argparse
 import dask
@@ -101,11 +98,11 @@ class Autoencoder(nn.Module):
 
 
 def _build_model(config_state: dict, config_model: dict, device: torch.device) -> tuple[Autoencoder, dict, dict]:
-    r"""Build the autoencoder from a trained encoder and a trained or new decoder, with the dropout of the fine-tuning.
+    r"""Build the autoencoder from a trained encoder and its trained decoder, with the dropout of the fine-tuning.
 
     Arguments:
-        config_state : Checkpoints of the encoder and of the decoder, None for a new decoder.
-        config_model : Group of variables, dropout of the fine-tuning and architecture of a new decoder.
+        config_state : Checkpoints of the encoder and of the decoder.
+        config_model : Dropout of the fine-tuning.
         device       : Target device.
 
     Returns:
@@ -114,21 +111,13 @@ def _build_model(config_state: dict, config_model: dict, device: torch.device) -
         config_decoder : Constructor kwargs of the decoder.
     """
 
-    group          = config_model["group"]
     path_encoder   = PATH_MODELS / config_state["encoder"]
+    path_decoder   = PATH_MODELS / config_state["decoder"]
     config_encoder = {**OmegaConf.to_container(load_config(path_encoder)), "dropout": config_model["dropout"]}
+    config_decoder = {**OmegaConf.to_container(load_config(path_decoder)), "dropout": config_model["dropout"]}
     encoder        = load_weights(Encoder(**config_encoder), path_encoder, device="cpu")
-
-    # A new decoder reads the latent channels of the encoder, with the architecture given in the configuration
-    if config_state["decoder"] is None:
-        config_decoder = {**config_model["decoder"], "group": group, "lat_channels": encoder.lat_channels, "dropout": config_model["dropout"]}
-        decoder        = Decoder(**config_decoder)
-    else:
-        path_decoder   = PATH_MODELS / config_state["decoder"]
-        config_decoder = {**OmegaConf.to_container(load_config(path_decoder)), "dropout": config_model["dropout"]}
-        decoder        = load_weights(Decoder(**config_decoder), path_decoder, device="cpu")
-
-    model = Autoencoder(encoder, decoder)
+    decoder        = load_weights(Decoder(**config_decoder), path_decoder, device="cpu")
+    model          = Autoencoder(encoder, decoder)
 
     return model.to(device).train(), config_encoder, config_decoder
 
@@ -141,7 +130,6 @@ def forward_loss(
     device        : torch.device,
     memory_format : torch.memory_format,
     losses        : tuple[str, ...] = ("uniform",),
-    dtype         : torch.dtype = torch.bfloat16,
     functions     : dict | None = None,
 ) -> dict[str, Tensor]:
     r"""Encode and decode the states of a batch and compute the mean squared errors over the sea.
@@ -154,7 +142,6 @@ def forward_loss(
         device        : Target device.
         memory_format : Layout of the states in memory, the channels last during the training.
         losses        : Names of the losses, 'uniform' (each sea point weighing the same), 'levels' or 'columns'.
-        dtype         : Precision of the autocast, float16 on the GPUs without bfloat16 (T4).
         functions     : Loss of each name, LOSSES and the losses of the training, None for LOSSES.
 
     Returns:
@@ -164,7 +151,7 @@ def forward_loss(
     x_inp_s, x_inp_o, _, _, c_inp, _ = batch
     x = {"surface": x_inp_s, "ocean": x_inp_o, "era5": c_inp}[group][:, 0].to(device, memory_format=memory_format)
 
-    with torch.autocast(device_type=device.type, dtype=dtype):
+    with torch.autocast(device_type=device.type, dtype=torch.bfloat16):
         x_pred = model(x)
 
     functions = LOSSES if functions is None else functions
@@ -184,7 +171,7 @@ def training(
     Arguments:
         config_state    : Checkpoints of the encoder and of the decoder, saving option.
         config_training : Batch sizes, optimizer steps, learning rate schedule, validation and stopping.
-        config_model    : Group of variables, dropout of the fine-tuning and architecture of a new decoder.
+        config_model    : Group of variables and dropout of the fine-tuning.
         config_wandb    : Weights & Biases entity, project and mode.
         config_cluster  : Slurm resources and number of jobs that may resume the training after the first one.
     """
@@ -208,17 +195,7 @@ def training(
     steps_update        = config_training["steps_update"]
     samples_validation  = config_training["samples_validation"]
     stopping_window     = config_training["stopping_window"]
-    dtype               = getattr(torch, config_training.get("precision", "bfloat16"))
-
-    # The column-weighted variants of the ocean: chosen variables weighing more, or the gradients matched too
-    functions = dict(LOSSES)
-    if group == "ocean":
-        variables = DATASET_VARIABLES_OCEAN
-        weights   = config_training.get("variable_weights", {})
-        weights   = torch.tensor([float(weights.get(v, 1.0)) for v in variables], device=device)
-        gradient  = config_training.get("gradient_weight", 1.0)
-        functions["columns_weighted"] = lambda x, x_pred, mask: loss_mse_columns(x, x_pred, mask, weights)
-        functions["columns_gradient"] = lambda x, x_pred, mask: loss_mse_columns(x, x_pred, mask) + gradient * loss_gradient_columns(x, x_pred, mask)
+    functions           = dict(LOSSES)
 
     # Security
     assert loss_name in functions or loss_name == "dynamic", f"ERROR - loss must be one of {list(functions)} or dynamic, got {loss_name}."
@@ -303,16 +280,9 @@ def training(
         model      = DDP(model, broadcast_buffers=False, gradient_as_bucket_view=True, **ddp_kwargs)
     raw_model = model.module if hasattr(model, "module") else model
 
-    # A trained encoder next to a new decoder learns more slowly, so that the first random decodings do not undo it
-    scale_encoder = config_training.get("learning_rate_scale_encoder", 1.0)
-    groups        = [
-        {"params": raw_model.encoder.parameters(), "lr": config_training["learning_rate_peak"] * scale_encoder},
-        {"params": raw_model.decoder.parameters(), "lr": config_training["learning_rate_peak"]},
-    ]
+    # One group of parameters per network, as in the optimizer states of the runs that may be resumed
+    groups    = [{"params": raw_model.encoder.parameters()}, {"params": raw_model.decoder.parameters()}]
     optimizer = SOAP(groups, lr=config_training["learning_rate_peak"], max_precond_size=1024)
-
-    # Without bfloat16, the float16 gradients are scaled so that the small ones do not vanish
-    scaler = torch.amp.GradScaler(enabled=dtype == torch.float16)
     scheduler = warmup_cosine_decay(
         optimizer    = optimizer,
         lr_start     = config_training["learning_rate_start"],
@@ -324,8 +294,6 @@ def training(
     if state is not None:
         optimizer.load_state_dict(state["optimizer"])
         scheduler.load_state_dict(state["scheduler"])
-        if "scaler" in state:
-            scaler.load_state_dict(state["scaler"])
         if "loss_weights" in state:
             functions[loss_name].weights.copy_(state["loss_weights"])
 
@@ -341,22 +309,22 @@ def training(
 
     for step, batch in enumerate(dataloader_training):
 
-        loss              = forward_loss(model, batch, group, mask, device, memory_format, (loss_name,), dtype, functions)[loss_name] / steps_gradient_accumulation
+        loss              = forward_loss(model, batch, group, mask, device, memory_format, (loss_name,), functions)[loss_name] / steps_gradient_accumulation
         loss_accumulator += loss.item()
 
         # Only the last accumulation step synchronizes the gradients
         is_last_accumulation_step = (step + 1) % steps_gradient_accumulation == 0
         if is_distributed and not is_last_accumulation_step:
             with model.no_sync():
-                scaler.scale(loss).backward()
+                loss.backward()
         else:
-            scaler.scale(loss).backward()
+            loss.backward()
         del batch, loss
 
         if not is_last_accumulation_step:
             continue
 
-        gradient_norm     = safe_gradient_step(optimizer=optimizer, grad_clip=1.0, scaler=scaler if scaler.is_enabled() else None)
+        gradient_norm     = safe_gradient_step(optimizer=optimizer, grad_clip=1.0)
         loss_logging     += loss_accumulator
         loss_step         = loss_accumulator
         loss_accumulator  = 0.0
@@ -386,7 +354,7 @@ def training(
             metrics = dict.fromkeys(names, 0.0)
             with torch.no_grad():
                 for batch in dataloader_validation:
-                    for name, value in forward_loss(model, batch, group, mask, device, memory_format, names, dtype, functions).items():
+                    for name, value in forward_loss(model, batch, group, mask, device, memory_format, names, functions).items():
                         metrics[name] += value.item() / len(dataloader_validation)
             model.train()
 
@@ -419,7 +387,6 @@ def training(
                 "scheduler"            : scheduler.state_dict(),
                 "losses_validation"    : losses_validation,
                 "loss_validation_best" : loss_validation_best,
-                "scaler"               : scaler.state_dict(),
                 **({"loss_weights": functions[loss_name].weights} if loss_name == "dynamic" else {}),
             })
 
@@ -434,7 +401,7 @@ def training(
 if __name__ == "__main__":
 
     parser = argparse.ArgumentParser(description="Fine-tune an encoder and its decoder jointly, as an autoencoder.")
-    parser.add_argument("--config", "-c", type=str, required=True, help="Path to the .yml configuration, e.g. configs/autoencoder/autoencoder-ocean.yml.")
+    parser.add_argument("--config", "-c", type=str, required=True, help="Path to the .yml configuration, e.g. configs/autoencoder/autoencoder-ocean-long-ia.yml.")
     parser.add_argument("--backend", "-b", type=str, default="slurm", choices=["slurm", "async"], help="Computation backend, 'slurm' for the cluster and 'async' for local execution.")
 
     args   = parser.parse_args()
