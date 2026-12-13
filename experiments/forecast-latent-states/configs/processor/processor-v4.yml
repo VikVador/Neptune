@@ -25,7 +25,7 @@ Training:
     "batch_size_per_gpu"  : [1]
     "samples_fit"         : [64]
     "samples_validation"  : [128]
-    "steps_update"        : [140000]
+    "steps_update"        : [130000]
     "steps_logging"       : [8]
     "steps_validation"    : [256]
     "steps_checkpoint"    : [256]
