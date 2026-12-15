@@ -55,8 +55,10 @@ class FlowProcessor(Processor):
             self.in_cells.in_features + sum(self.lat_channels), self.in_cells.out_features
         )
 
-        # The flow time, and the step length for MeanFlow, are encoded with sines then mixed by a small network
+        # The flow time, and the step length for MeanFlow, are encoded with sines then mixed by a small network,
+        # with lower frequencies for MeanFlow, whose target holds the derivative of the network along the time
         times = 2 if meanflow else 1
+        self.time_scale = 1e1 if meanflow else 1e3
         self.time_encoding = SineEncoding(self.mod_features, omega=1e3)
         self.time_mlp = nn.Sequential(
             nn.Linear(times * self.mod_features, self.mod_features),
@@ -86,7 +88,7 @@ class FlowProcessor(Processor):
         """
 
         times = t[:, None] if h is None else torch.stack([t, h], dim=-1)
-        embedding = self.time_mlp(self.time_encoding(1e3 * times.float()).flatten(1))
+        embedding = self.time_mlp(self.time_encoding(self.time_scale * times.float()).flatten(1))
 
         return self.trunk([*fields, x], torch.cat([embedding, date.to(embedding.dtype)], dim=-1))
 
@@ -181,9 +183,13 @@ class FlowProcessor(Processor):
             fields, date = self._condition(z_inp_s, z_inp_o, z_f, date)
             x_1 = torch.cat([z_out_s, z_out_o.flatten(1, 2)], dim=1)
             prediction, target = self._losses(x_1, fields, date)
-            error_s, error_o = (
-                (prediction.float() - target).square().split(self.lat_channels, dim=1)
-            )
+            error = (prediction.float() - target).square()
+
+            # MeanFlow weighs each sample by the inverse of its error, so that the large errors do not dominate
+            if self.meanflow:
+                error = error / (error.mean(dim=(1, 2, 3), keepdim=True) + 1e-3).detach()
+
+            error_s, error_o = error.split(self.lat_channels, dim=1)
             return error_s.mean(), error_o.mean()
 
         batch = len(z_inp_s)

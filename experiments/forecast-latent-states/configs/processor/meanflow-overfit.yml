@@ -5,7 +5,7 @@ WandB:
 
 Cluster:
     "account"       : ["bsmfc"]
-    "partition"     : ["debug-gpu"]
+    "partition"     : ["gpu"]
     "time"          : ["01:58:00"]
     "nodes"         : [1]
     "cpus-per-node" : [8]
