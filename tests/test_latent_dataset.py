@@ -9,7 +9,7 @@ from pathlib import Path
 
 import neptune.data.latents as latents
 
-from neptune.data.latents import LatentDataset
+from neptune.data.latents import LatentDataset, _encode_date
 
 # fmt: off
 #
@@ -68,7 +68,7 @@ def test_latent_dataset_typical(path_latents: Path, in_memory: bool) -> None:
         z_f, torch.full_like(z_f, 0.5)
     )
     assert torch.allclose(
-        date, torch.tensor([np.sin(2 * np.pi * 3 / 366), np.cos(2 * np.pi * 3 / 366)]).float()
+        date, torch.tensor([np.sin(2 * np.pi * 2 / 366), np.cos(2 * np.pi * 2 / 366)]).float()
     )
 
 
@@ -110,3 +110,13 @@ def test_latent_dataset_years(path_latents: Path) -> None:
 
     with pytest.raises(AssertionError):
         LatentDataset("training", input_states=2, years=[2000, 2002])
+
+
+def test_encode_date_continuous() -> None:
+    r"""Determines if the date encoding moves by one day from Dec 31 to Jan 1, in leap and common years."""
+
+    step = 2 * np.pi / 365
+    for first, second in [("2019-12-31", "2020-01-01"), ("2018-12-31", "2019-01-01")]:
+        a, b = (_encode_date(np.datetime64(d)) for d in (first, second))
+        assert torch.allclose(b, torch.tensor([0.0, 1.0]))
+        assert abs(torch.linalg.norm(a - b).item() - 2 * np.sin(step / 2)) < 1e-4

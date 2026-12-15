@@ -1,4 +1,5 @@
-r"""Train the latent processor, an FGN transformer forecasting the next latent surface and ocean states with the CRPS."""
+r"""Train the latent processor forecasting the next latent surface and ocean states, an FGN trained with the CRPS or a
+flow trained by flow matching or MeanFlow."""
 
 import argparse
 import math
@@ -23,11 +24,13 @@ from torch.utils.data import DataLoader, DistributedSampler, Subset
 
 import neptune.data
 import neptune.data.latents
+import neptune.model.flow
 import neptune.model.processor
 import neptune.training
 
 from neptune.config import PATH_MODELS
 from neptune.data.latents import get_latent_dataloaders
+from neptune.model.flow import FlowProcessor
 from neptune.model.processor import Processor, ProcessorRollout
 from neptune.tools import (
     generate_run_name,
@@ -40,6 +43,23 @@ from neptune.training import get_run_id, has_converged, submit_resume
 
 # fmt: off
 #
+def _processor(config: dict) -> Processor:
+    r"""Build the processor of a configuration, an FGN or a flow trained by flow matching or MeanFlow.
+
+    Arguments:
+        config : Constructor kwargs, with the method "fgn", "flow" or "meanflow" (FGN if absent).
+
+    Returns:
+        model : Processor.
+    """
+
+    config = dict(config)
+    method = config.pop("method", "fgn")
+    assert method in ("fgn", "flow", "meanflow"), f"ERROR - method must be fgn, flow or meanflow, got {method}."
+
+    return Processor(**config) if method == "fgn" else FlowProcessor(meanflow=method == "meanflow", **config)
+
+
 def _build_model(
     config_model    : dict,
     checkpoint_name : str | None,
@@ -63,10 +83,10 @@ def _build_model(
         # The dropout and the checkpointing of a fine-tuning come from its own configuration, the rest from the checkpoint
         config    = OmegaConf.to_container(load_config(ckpt_path))
         config    = {**config, **{key: config_model[key] for key in ("dropout", "checkpointing") if key in config_model}}
-        model     = load_weights(Processor(**config).to(device), ckpt_path, device=str(device)).train()
+        model     = load_weights(_processor(config).to(device), ckpt_path, device=str(device)).train()
     else:
         config = config_model
-        model  = Processor(**config).to(device)
+        model  = _processor(config).to(device)
 
     return model, config
 
@@ -103,19 +123,21 @@ def validate(
 
 
 def forward_loss(
-    model   : torch.nn.Module,
-    batch   : tuple,
-    members : int,
-    device  : torch.device,
+    model    : torch.nn.Module,
+    batch    : tuple,
+    members  : int,
+    device   : torch.device,
+    training : bool = False,
 ) -> tuple[Tensor, Tensor]:
-    r"""Forecast the next latent states of a batch with an ensemble and compute their fair CRPS.
+    r"""Forecast the next latent states of a batch with an ensemble and compute their fair CRPS, or the flow losses.
 
     Arguments:
-        model   : Processor, possibly wrapped by DDP.
-        batch   : Previous latents, forcing, date and next latents, from LatentDataset, a trajectory of K days
-                  when the processor is a ProcessorRollout.
-        members : Number of ensemble members E per state.
-        device  : Target device.
+        model    : Processor, possibly wrapped by DDP.
+        batch    : Previous latents, forcing, date and next latents, from LatentDataset, a trajectory of K days
+                   when the processor is a ProcessorRollout.
+        members  : Number of ensemble members E per state.
+        device   : Target device.
+        training : Whether a flow returns its training losses, instead of the CRPS of its samples.
 
     Returns:
         loss_surface : CRPS of the latent surface states, averaged over the days, the channels and the grid.
@@ -123,6 +145,12 @@ def forward_loss(
     """
 
     z_inp_s, z_inp_o, z_f, date, z_out_s, z_out_o = (t.to(device, non_blocking=True) for t in batch)
+
+    # A flow is trained on the squared error of its velocity, going through the forward of DDP
+    raw_model = model.module if hasattr(model, "module") else model
+    if training and isinstance(raw_model, FlowProcessor):
+        with torch.autocast(device_type=device.type, dtype=torch.bfloat16):
+            return model(z_inp_s, z_inp_o, z_f, date, z_out_s=z_out_s, z_out_o=z_out_o)
 
     with torch.autocast(device_type=device.type, dtype=torch.bfloat16):
         z_pred_s, z_pred_o = model(z_inp_s, z_inp_o, z_f, date, members=members)
@@ -187,6 +215,7 @@ def training(
         years_training,
         samples_fit,
         rollout_days,
+        samples_training,
     ) = (
         config_state["saving"],
         config_state["checkpoint_name"],
@@ -211,10 +240,13 @@ def training(
         config_training.get("years_training"),
         config_training.get("samples_fit"),
         config_training.get("rollout_days", 1),
+        config_training.get("samples_training"),
     )
 
     # Security
-    assert members > 1, f"ERROR - The fair CRPS compares the members of an ensemble, members must be > 1, got {members}."
+    method = config_model.get("method", "fgn")
+    assert method != "fgn" or members > 1, f"ERROR - The fair CRPS compares the members of an ensemble, members must be > 1, got {members}."
+    assert method == "fgn" or rollout_days == 1, "ERROR - The flows are trained on a single day, rollout_days must be 1."
     # Each GPU reads its share of the fixed days, whole batches only: any other number would drop days without a word
     samples_per_step = batch_size_per_gpu * world_size
     assert samples_validation % samples_per_step == 0, f"ERROR - samples_validation counts the days of all the GPUs, it must be a multiple of {samples_per_step}, got {samples_validation}."
@@ -228,7 +260,9 @@ def training(
     positions     = "_ropeonly" if config.get("rope", False) else "_norope"
     target        = "dz" if config.get("increments", True) else "z"
     years         = "" if years_training is None else f"_y{min(years_training)}" + ("" if len(years_training) == 1 else f"-{max(years_training)}")
-    run_name      = generate_run_name(f"PRO_cells_hc{config.get('hid_channels', 1024)}_hb{config.get('hid_blocks', 16)}_ff{config.get('ffn_factor', 4)}{positions}_{target}{years}{f'_ro{rollout_days}' if rollout_days > 1 else ''}{f'_m{members}' if members != 2 else ''}", previous_name, get_run_id())
+    kind          = "cells" if method == "fgn" else method
+    metric        = "CRPS" if method == "fgn" else "MSE"
+    run_name      = generate_run_name(f"PRO_{kind}_hc{config.get('hid_channels', 1024)}_hb{config.get('hid_blocks', 16)}_ff{config.get('ffn_factor', 4)}{positions}_{target}{years}{f'_ro{rollout_days}' if rollout_days > 1 else ''}{f'_m{members}' if method == 'fgn' and members != 2 else ''}", previous_name, get_run_id())
     run_path      = PATH_MODELS / run_name
 
     # A job restarted after a crash or a time limit always resumes exactly where its run stopped
@@ -285,6 +319,7 @@ def training(
         is_distributed     = is_distributed,
         seed               = optimizer_step,
         output_states      = rollout_days,
+        samples_training   = samples_training,
     )
 
     # Fixed training days, to follow how well the training days themselves are fitted
@@ -351,7 +386,7 @@ def training(
     for step, batch in enumerate(dataloader_training):
 
         # Forward pass and loss, the surface and the ocean weighing the same
-        loss_surface, loss_ocean = forward_loss(model, batch, members, device)
+        loss_surface, loss_ocean = forward_loss(model, batch, members, device, training=True)
         loss                     = (loss_surface + loss_ocean) / steps_gradient_accumulation
         samples_seen            += batch_size_per_gpu * world_size
 
@@ -405,8 +440,8 @@ def training(
             if rank == 0 and optimizer_step > update_logged:
                 wandb.log({
                     "Training/Loss"              : loss_surface_mean + loss_ocean_mean,
-                    "Training/CRPS Surface"      : loss_surface_mean,
-                    "Training/CRPS Ocean"        : loss_ocean_mean,
+                    f"Training/{metric} Surface" : loss_surface_mean,
+                    f"Training/{metric} Ocean"   : loss_ocean_mean,
                     "Informations/Steps Update"  : optimizer_step,
                     "Informations/Samples Seen"  : samples_seen,
                     "Informations/Gradient Norm" : gradient_norm,
@@ -538,6 +573,7 @@ if __name__ == "__main__":
             modules        = [
                 neptune.data,
                 neptune.data.latents,
+                neptune.model.flow,
                 neptune.model.processor,
                 neptune.training,
             ],

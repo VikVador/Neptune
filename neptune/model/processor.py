@@ -203,6 +203,34 @@ class Processor(nn.Module):
         # Positions (latitude, longitude) of the cells
         self.register_buffer("positions", _positions(self.shape_surface), persistent=False)
 
+    def trunk(self, fields: list[Tensor], mod: Tensor) -> Tensor:
+        r"""Run the transformer on the cells, from their input channels to their output channels.
+
+        Arguments:
+            fields : Input fields of the cells, joined with the static fields along the channels [(B, C_i, Y', X')].
+            mod    : Modulation vector of every block (B, D + D_d).
+
+        Returns:
+            y : Output channels of the cells, the surface then the ocean (B, C_s + C_o * Z', Y', X').
+        """
+
+        # The channels of a cell: the input fields and the static fields (B, C_in, Y', X')
+        x = torch.cat(
+            [*fields, self.static.expand(len(mod), *self.static.shape).to(fields[0].dtype)], dim=1
+        )
+        h = self.in_cells(x.flatten(2).transpose(1, 2))
+
+        for block in self.blocks:
+            h = block(h, mod, pos=self.positions)
+
+        a, b = self.out_ada_zero(mod)
+
+        return (
+            self.out_cells((a + 1) * self.out_norm(h) + b)
+            .transpose(1, 2)
+            .unflatten(2, self.shape_surface)
+        )
+
     def forward(
         self,
         z_inp_s: Tensor,
@@ -237,27 +265,7 @@ class Processor(nn.Module):
         date = date[:, : self.date_features]
         mod = torch.cat([noise, date if self.date_proj is None else self.date_proj(date)], dim=-1)
 
-        # The channels of a cell: surface and ocean of the previous days, forcing, static fields (B * E, C_in, Y', X')
-        x = torch.cat(
-            [
-                z_inp_s.flatten(1, 2),
-                z_inp_o.flatten(1, 3),
-                z_f,
-                self.static.expand(len(z_f), *self.static.shape).to(z_f.dtype),
-            ],
-            dim=1,
-        )
-        h = self.in_cells(x.flatten(2).transpose(1, 2))
-
-        for block in self.blocks:
-            h = block(h, mod, pos=self.positions)
-
-        a, b = self.out_ada_zero(mod)
-        y = (
-            self.out_cells((a + 1) * self.out_norm(h) + b)
-            .transpose(1, 2)
-            .unflatten(2, self.shape_surface)
-        )
+        y = self.trunk([z_inp_s.flatten(1, 2), z_inp_o.flatten(1, 3), z_f], mod)
         z_out_s, z_out_o = y.split(self.lat_channels, dim=1)
         z_out_o = z_out_o.unflatten(1, (-1, self.shape_ocean[0]))
 

@@ -14,6 +14,7 @@ dependencies = [
   "cmocean>=4.0.3",
   "dask>=2024.6.2",
   "dawgz==1.0.4",
+  "flow_matching>=1.0.10",
   "matplotlib>=3.9.0",
   "netCDF4>=1.7.0",
   "numpy>=1.26.3",

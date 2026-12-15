@@ -44,8 +44,11 @@ def _encode_date(date: np.datetime64) -> Tensor:
         encoding : (sin, cos) of the year progress (2,).
     """
 
-    day = (date.astype("datetime64[D]") - date.astype("datetime64[Y]")).astype(int) + 1
-    angle = torch.tensor(2 * torch.pi * day / 366)
+    # Days since Jan 1 over the length of the year, so that Dec 31 and Jan 1 are one day apart
+    year = date.astype("datetime64[Y]")
+    day = (date.astype("datetime64[D]") - year).astype(int)
+    length = ((year + 1).astype("datetime64[D]") - year.astype("datetime64[D]")).astype(int)
+    angle = torch.tensor(2 * torch.pi * day / length)
 
     return torch.stack([angle.sin(), angle.cos()]).float()
 
@@ -186,6 +189,7 @@ def get_latent_dataloaders(
     is_distributed: bool = False,
     seed: int = 0,
     output_states: int = 1,
+    samples_training: int | None = None,
 ) -> tuple[DataLoader, DataLoader, DataLoader]:
     r"""Build the training, validation and test dataloaders of the latents.
 
@@ -201,6 +205,8 @@ def get_latent_dataloaders(
         is_distributed     : Whether to split each dataloader between the processes.
         seed               : Seed of the distributed shuffling, changed when a training resumes.
         output_states      : Number of next states K of each sample, a trajectory when K > 1.
+        samples_training   : Number of fixed training samples kept, spread over the split, to overfit a few days
+                             (every sample if None).
 
     Returns:
         dataloader_training   : Shuffled training samples.
@@ -213,6 +219,10 @@ def get_latent_dataloaders(
         LatentDataset("validation", input_states, output_states=output_states),
         LatentDataset("test", input_states, output_states=output_states),
     ]
+
+    # A few fixed training days, to check that the processor can fit them
+    if samples_training is not None:
+        datasets[0] = Subset(datasets[0], get_fixed_indices(len(datasets[0]), samples_training))
 
     # The same validation days at every validation, evenly spread over the split
     if samples_validation is not None:
