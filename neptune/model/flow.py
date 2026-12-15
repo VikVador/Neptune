@@ -6,13 +6,13 @@ __all__ = [
 
 import torch
 import torch.nn as nn
+import torch.nn.attention
 
 from azula.nn.layers import SineEncoding
 from flow_matching.path import AffineProbPath
 from flow_matching.path.scheduler import CondOTScheduler
 from flow_matching.solver import ODESolver
 from torch import Tensor
-from torch.nn.attention import SDPBackend, sdpa_kernel
 from typing import Any
 
 from neptune.model.processor import Processor
@@ -140,7 +140,7 @@ class FlowProcessor(Processor):
 
         # The average velocity u over [t, t + h] satisfies u = v + h du/dt along the path, the end being fixed,
         # the attention computed by the math kernel as the fused ones have no forward-mode derivative
-        with torch.no_grad(), sdpa_kernel(SDPBackend.MATH):
+        with torch.no_grad(), torch.nn.attention.sdpa_kernel(torch.nn.attention.SDPBackend.MATH):
             _, dudt = torch.func.jvp(
                 lambda x, t, h: self.velocity(x, t, h, fields, date),
                 (sample.x_t, t, h),
