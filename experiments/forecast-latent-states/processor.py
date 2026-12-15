@@ -114,9 +114,11 @@ def validate(
     with torch.no_grad(), torch.random.fork_rng(devices=[device] if device.type == "cuda" else []):
         torch.manual_seed(0)
         for batch in dataloader:
-            loss_surface, loss_ocean = forward_loss(model, batch, members, device)
-            losses[0] += loss_surface.item() / len(dataloader)
-            losses[1] += loss_ocean.item() / len(dataloader)
+            # One day at a time, the members of a whole batch and their CRPS not fitting next to the training
+            for day in zip(*(t.split(1) for t in batch), strict=True):
+                loss_surface, loss_ocean = forward_loss(model, day, members, device)
+                losses[0] += loss_surface.item() / (len(dataloader) * len(batch[0]))
+                losses[1] += loss_ocean.item() / (len(dataloader) * len(batch[0]))
     model.train()
 
     return losses
