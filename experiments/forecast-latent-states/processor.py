@@ -47,7 +47,7 @@ def _processor(config: dict) -> Processor:
     r"""Build the processor of a configuration, an FGN or a flow trained by flow matching or MeanFlow.
 
     Arguments:
-        config : Constructor kwargs, with the method "fgn", "flow" or "meanflow" (FGN if absent).
+        config : Constructor kwargs, with the method "fgn", "flow", "meanflow" or "imeanflow" (FGN if absent).
 
     Returns:
         model : Processor.
@@ -55,9 +55,14 @@ def _processor(config: dict) -> Processor:
 
     config = dict(config)
     method = config.pop("method", "fgn")
-    assert method in ("fgn", "flow", "meanflow"), f"ERROR - method must be fgn, flow or meanflow, got {method}."
+    assert method in ("fgn", "flow", "meanflow", "imeanflow"), (
+        f"ERROR - method must be fgn, flow, meanflow or imeanflow, got {method}."
+    )
 
-    return Processor(**config) if method == "fgn" else FlowProcessor(meanflow=method == "meanflow", **config)
+    if method == "fgn":
+        return Processor(**config)
+
+    return FlowProcessor(meanflow="meanflow" in method, improved=method == "imeanflow", **config)
 
 
 def _build_model(

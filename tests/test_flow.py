@@ -16,7 +16,7 @@ def _flow(monkeypatch: pytest.MonkeyPatch, **kwargs: Any) -> FlowProcessor:
 
     Arguments:
         monkeypatch : Replaces the static fields of the Black Sea by random ones on the tiny grid.
-        kwargs      : Keyword arguments of the flow processor (meanflow, steps, solver).
+        kwargs      : Keyword arguments of the flow processor (meanflow, improved, steps, solver).
 
     Returns:
         processor : Tiny flow processor in evaluation mode.
@@ -59,11 +59,11 @@ def test_flow_sample(monkeypatch: pytest.MonkeyPatch, meanflow: bool, solver: st
     assert not torch.allclose(z_s[:, 0], z_s[:, 1])
 
 
-@pytest.mark.parametrize("meanflow", [False, True])
-def test_flow_losses(monkeypatch: pytest.MonkeyPatch, meanflow: bool) -> None:
+@pytest.mark.parametrize("meanflow, improved", [(False, False), (True, False), (True, True)])
+def test_flow_losses(monkeypatch: pytest.MonkeyPatch, meanflow: bool, improved: bool) -> None:
     r"""Determines if the losses are positive scalars whose gradients reach every parameter, next to their errors."""
 
-    processor = _flow(monkeypatch, meanflow=meanflow).train()
+    processor = _flow(monkeypatch, meanflow=meanflow, improved=improved).train()
 
     z_out_s, z_out_o = _targets(2)
     loss_s, loss_o, mse_s, mse_o = processor(*_inputs(2), z_out_s=z_out_s, z_out_o=z_out_o)
@@ -102,3 +102,37 @@ def test_flow_meanflow_target(monkeypatch: pytest.MonkeyPatch) -> None:
 
     assert (h > 0).any() and (h == 0).any()
     assert torch.allclose(target, v + h * (a * v + b - c), atol=1e-5)
+
+
+def test_flow_improved_meanflow_target(monkeypatch: pytest.MonkeyPatch) -> None:
+    r"""Determines if the improved MeanFlow target differentiates along the velocity predicted at a zero step."""
+
+    processor = _flow(monkeypatch, meanflow=True, improved=True)
+
+    # The same stand-in average velocity, whose predicted velocity at a zero step is a x + b t
+    a, b, c = 0.5, 2.0, 3.0
+    processor.velocity = lambda x, t, h, fields, date: (
+        a * x + b * t[:, None, None, None] + c * h[:, None, None, None]
+    )
+
+    torch.manual_seed(1)
+    x_1 = torch.randn(64, C_S + C_O * Z, Y, X)
+    _, target = processor._losses(x_1, [], torch.zeros(64, 0))
+
+    torch.manual_seed(1)
+    x_1 = torch.randn(64, C_S + C_O * Z, Y, X)
+    x_0 = torch.randn_like(x_1)
+    t, end = torch.sigmoid(0.4 + torch.randn(2, 64)).sort(dim=0).values
+    end = torch.where(torch.rand(64) < 0.75, t, end)
+    h, t = (end - t)[:, None, None, None], t[:, None, None, None]
+    x_t = (1 - t) * x_0 + t * x_1
+    v, v_pred = x_1 - x_0, a * x_t + b * t
+
+    assert torch.allclose(target, v + h * (a * v_pred + b - c), atol=1e-5)
+
+
+def test_flow_improved_requires_meanflow(monkeypatch: pytest.MonkeyPatch) -> None:
+    r"""Determines if the improved variant is refused without MeanFlow."""
+
+    with pytest.raises(AssertionError):
+        _flow(monkeypatch, meanflow=False, improved=True)

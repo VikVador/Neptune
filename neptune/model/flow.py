@@ -26,6 +26,8 @@ class FlowProcessor(Processor):
     Arguments:
         meanflow : Whether the transformer predicts the average velocity over a time step (MeanFlow), or the
                    instantaneous velocity (flow matching).
+        improved : Whether MeanFlow differentiates along the predicted velocity instead of the conditional one
+                   (improved MeanFlow, Geng et al., 2026).
         steps    : Number of steps of the sampling, from the noise to the next states.
         solver   : Solver of the flow matching sampling ("euler" or "midpoint"), MeanFlow stepping with its average
                    velocity.
@@ -35,6 +37,7 @@ class FlowProcessor(Processor):
     def __init__(
         self,
         meanflow: bool = False,
+        improved: bool = False,
         steps: int = 16,
         solver: str = "euler",
         **kwargs: Any,
@@ -43,9 +46,13 @@ class FlowProcessor(Processor):
             "ERROR - The flow predicts the next states, not increments."
         )
         assert steps > 0, f"ERROR - steps must be positive, got {steps}."
+        assert meanflow or not improved, (
+            "ERROR - improved is a variant of MeanFlow, meanflow must be True."
+        )
         super().__init__(increments=False, **kwargs)
 
         self.meanflow = meanflow
+        self.improved = improved
         self.steps = steps
         self.solver = solver
         self.path = AffineProbPath(scheduler=CondOTScheduler())
@@ -143,10 +150,14 @@ class FlowProcessor(Processor):
         # The average velocity u over [t, t + h] satisfies u = v + h du/dt along the path, the end being fixed,
         # the attention computed by the math kernel as the fused ones have no forward-mode derivative
         with torch.no_grad(), torch.nn.attention.sdpa_kernel(torch.nn.attention.SDPBackend.MATH):
+            # Improved MeanFlow follows the predicted velocity, a step of length zero, whose variance is lower
+            tangent = sample.dx_t
+            if self.improved:
+                tangent = self.velocity(sample.x_t, t, torch.zeros_like(h), fields, date).float()
             _, dudt = torch.func.jvp(
                 lambda x, t, h: self.velocity(x, t, h, fields, date),
                 (sample.x_t, t, h),
-                (sample.dx_t, torch.ones_like(t), -torch.ones_like(h)),
+                (tangent, torch.ones_like(t), -torch.ones_like(h)),
             )
             target = sample.dx_t + h[:, None, None, None] * dudt.float()
 
