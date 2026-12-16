@@ -228,6 +228,7 @@ def get_latent_dataloaders(
     if samples_validation is not None:
         datasets[1] = Subset(datasets[1], get_fixed_indices(len(datasets[1]), samples_validation))
 
+    # The workers are kept from one epoch to the next, an epoch being a few batches when overfitting a few days
     dataloaders = []
     for dataset, shuffle in zip(datasets, (True, False, False), strict=True):
         sampler = (
@@ -244,6 +245,7 @@ def get_latent_dataloaders(
                 num_workers=num_workers,
                 pin_memory=True,
                 drop_last=shuffle,
+                persistent_workers=num_workers > 0,
             )
         )
 

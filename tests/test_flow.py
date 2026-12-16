@@ -61,16 +61,19 @@ def test_flow_sample(monkeypatch: pytest.MonkeyPatch, meanflow: bool, solver: st
 
 @pytest.mark.parametrize("meanflow", [False, True])
 def test_flow_losses(monkeypatch: pytest.MonkeyPatch, meanflow: bool) -> None:
-    r"""Determines if the losses are positive scalars whose gradients reach every parameter."""
+    r"""Determines if the losses are positive scalars whose gradients reach every parameter, next to their errors."""
 
     processor = _flow(monkeypatch, meanflow=meanflow).train()
 
     z_out_s, z_out_o = _targets(2)
-    loss_s, loss_o = processor(*_inputs(2), z_out_s=z_out_s, z_out_o=z_out_o)
+    loss_s, loss_o, mse_s, mse_o = processor(*_inputs(2), z_out_s=z_out_s, z_out_o=z_out_o)
     (loss_s + loss_o).backward()
 
     assert loss_s.ndim == 0 and loss_s > 0 and loss_o > 0
     assert all(p.grad is not None for p in processor.parameters())
+    assert not mse_s.requires_grad and mse_s > 0 and mse_o > 0
+    if not meanflow:
+        assert torch.equal(loss_s.detach(), mse_s) and torch.equal(loss_o.detach(), mse_o)
 
 
 def test_flow_meanflow_target(monkeypatch: pytest.MonkeyPatch) -> None:

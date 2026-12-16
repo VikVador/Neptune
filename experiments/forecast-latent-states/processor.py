@@ -97,7 +97,7 @@ def validate(
     members    : int,
     device     : torch.device,
 ) -> list[float]:
-    r"""Compute the CRPS of fixed days, with the same noise at every validation.
+    r"""Compute the CRPS of fixed days, and the squared error of the flow of a flow, with the same noise each time.
 
     Arguments:
         model      : Processor, possibly wrapped by DDP.
@@ -106,19 +106,25 @@ def validate(
         device     : Target device.
 
     Returns:
-        losses : CRPS of the latent surface and ocean states, averaged over the days.
+        losses : CRPS of the latent surface and ocean states, then for a flow the squared errors of its flow,
+                 averaged over the days.
     """
 
+    raw_model = model.module if hasattr(model, "module") else model
+    flow      = isinstance(raw_model, FlowProcessor)
+
     model.eval()
-    losses = [0.0, 0.0]
+    losses = [0.0] * (4 if flow else 2)
     with torch.no_grad(), torch.random.fork_rng(devices=[device] if device.type == "cuda" else []):
         torch.manual_seed(0)
         for batch in dataloader:
             # One day at a time, the members of a whole batch and their CRPS not fitting next to the training
             for day in zip(*(t.split(1) for t in batch), strict=True):
-                loss_surface, loss_ocean = forward_loss(model, day, members, device)
-                losses[0] += loss_surface.item() / (len(dataloader) * len(batch[0]))
-                losses[1] += loss_ocean.item() / (len(dataloader) * len(batch[0]))
+                values = forward_loss(model, day, members, device)
+                if flow:
+                    values = (*values, *forward_loss(model, day, members, device, training=True)[2:])
+                for i, value in enumerate(values):
+                    losses[i] += value.item() / (len(dataloader) * len(batch[0]))
     model.train()
 
     return losses
@@ -142,8 +148,10 @@ def forward_loss(
         training : Whether a flow returns its training losses, instead of the CRPS of its samples.
 
     Returns:
-        loss_surface : CRPS of the latent surface states, averaged over the days, the channels and the grid.
-        loss_ocean   : CRPS of the latent ocean states, averaged over the days, the channels and the grid.
+        loss_surface : CRPS of the latent surface states, averaged over the days, the channels and the grid, or the
+                       training loss of the flow of the surface, followed by its unweighted squared error.
+        loss_ocean   : CRPS of the latent ocean states, averaged over the days, the channels and the grid, or the
+                       training loss of the flow of the ocean, followed by its unweighted squared error.
     """
 
     z_inp_s, z_inp_o, z_f, date, z_out_s, z_out_o = (t.to(device, non_blocking=True) for t in batch)
@@ -388,12 +396,14 @@ def training(
     for step, batch in enumerate(dataloader_training):
 
         # Forward pass and loss, the surface and the ocean weighing the same
-        loss_surface, loss_ocean = forward_loss(model, batch, members, device, training=True)
+        # A flow logs the unweighted squared errors of its flow, the FGN its CRPS
+        losses                   = forward_loss(model, batch, members, device, training=True)
+        loss_surface, loss_ocean = losses[:2]
         loss                     = (loss_surface + loss_ocean) / steps_gradient_accumulation
         samples_seen            += batch_size_per_gpu * world_size
 
-        losses_accumulator[0] += loss_surface.item() / steps_gradient_accumulation
-        losses_accumulator[1] += loss_ocean.item() / steps_gradient_accumulation
+        losses_accumulator[0] += losses[-2].item() / steps_gradient_accumulation
+        losses_accumulator[1] += losses[-1].item() / steps_gradient_accumulation
 
         # Only sync gradients on last accumulation step
         is_last_accumulation_step = ((step + 1) % steps_gradient_accumulation == 0)
@@ -405,7 +415,7 @@ def training(
             loss.backward()
 
         # Cleaning up memory
-        del batch, loss, loss_surface, loss_ocean
+        del batch, loss, losses, loss_surface, loss_ocean
 
         if not is_last_accumulation_step:
             continue
@@ -467,7 +477,7 @@ def training(
                 losses_fit    = None if losses_fit is None else [reduce_mean(loss, device) for loss in losses_fit]
                 loss_training = reduce_mean(loss_training, device)
 
-            loss_validation = sum(losses)
+            loss_validation = sum(losses[:2])
             losses_validation.append(loss_validation)
 
             if rank == 0:
@@ -480,13 +490,25 @@ def training(
                         "Informations/Steps Update"        : optimizer_step,
                         "Informations/Training Time [min]" : time_training / 60,
                     })
+                    if len(losses) == 4:
+                        wandb.log({
+                            "Validation/MSE Surface"    : losses[2],
+                            "Validation/MSE Ocean"      : losses[3],
+                            "Informations/Steps Update" : optimizer_step,
+                        })
                     if losses_fit is not None:
                         wandb.log({
-                            "Fit/Loss"                  : sum(losses_fit),
+                            "Fit/Loss"                  : sum(losses_fit[:2]),
                             "Fit/CRPS Surface"          : losses_fit[0],
                             "Fit/CRPS Ocean"            : losses_fit[1],
                             "Informations/Steps Update" : optimizer_step,
                         })
+                        if len(losses_fit) == 4:
+                            wandb.log({
+                                "Fit/MSE Surface"           : losses_fit[2],
+                                "Fit/MSE Ocean"             : losses_fit[3],
+                                "Informations/Steps Update" : optimizer_step,
+                            })
 
                 if saving and loss_validation < loss_validation_best:
                     save(raw_model, config, run_path / "best-validation")

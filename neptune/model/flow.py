@@ -161,7 +161,7 @@ class FlowProcessor(Processor):
         members: int = 1,
         z_out_s: Tensor | None = None,
         z_out_o: Tensor | None = None,
-    ) -> tuple[Tensor, Tensor]:
+    ) -> tuple[Tensor, ...]:
         r"""Sample the next latent states for each member of an ensemble, or compute the losses given the next states.
 
         Arguments:
@@ -174,8 +174,12 @@ class FlowProcessor(Processor):
             z_out_o : Next latent ocean states, to compute the losses instead of sampling (B, C_o, Z', Y', X').
 
         Returns:
-            z_out_s : Next latent surface states (B, E, C_s, Y', X'), or the squared error of its flow (,).
-            z_out_o : Next latent ocean states (B, E, C_o, Z', Y', X'), or the squared error of its flow (,).
+            z_out_s : Next latent surface states (B, E, C_s, Y', X'), or the loss of its flow (,).
+            z_out_o : Next latent ocean states (B, E, C_o, Z', Y', X'), or the loss of its flow (,).
+            mse_s   : Mean squared error of the flow of the surface, without weighting nor gradient, given the
+                      next states only (,).
+            mse_o   : Mean squared error of the flow of the ocean, without weighting nor gradient, given the
+                      next states only (,).
         """
 
         # The losses go through the forward, so that DDP synchronizes their gradients
@@ -184,13 +188,14 @@ class FlowProcessor(Processor):
             x_1 = torch.cat([z_out_s, z_out_o.flatten(1, 2)], dim=1)
             prediction, target = self._losses(x_1, fields, date)
             error = (prediction.float() - target).square()
+            mse_s, mse_o = (e.mean().detach() for e in error.split(self.lat_channels, dim=1))
 
             # MeanFlow weighs each sample by the inverse of its error, so that the large errors do not dominate
             if self.meanflow:
                 error = error / (error.mean(dim=(1, 2, 3), keepdim=True) + 1e-3).detach()
 
-            error_s, error_o = error.split(self.lat_channels, dim=1)
-            return error_s.mean(), error_o.mean()
+            loss_s, loss_o = (e.mean() for e in error.split(self.lat_channels, dim=1))
+            return loss_s, loss_o, mse_s, mse_o
 
         batch = len(z_inp_s)
         z_inp_s, z_inp_o, z_f, date = (
